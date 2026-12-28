@@ -1,16 +1,17 @@
 
 pub mod tcp_client_handle;
 
-use std::{net::SocketAddr};
+use std::{collections::HashMap, net::{IpAddr, SocketAddr}, time::Duration};
 
 use dashmap::DashMap;
 use tokio::{net::TcpListener, runtime::Runtime};
 
-use crate::{networking::server::{lobby_handler::{LobbyManager, LobbyManagerHandle}, tcp::tcp_client_handle::TCPClientInstanceHandle}, util::server_runtime};
+use crate::{networking::{ratecache::{EMPTY_IP_NODE, RateIpNode, RateNode}, server::{lobby_handler::{LobbyManager, LobbyManagerHandle}, tcp::tcp_client_handle::TCPClientInstanceHandle}}, util::server_runtime};
 
 pub struct TCPServerCore {
     listener: TcpListener,
     lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>,
+    rate_limit_cache: HashMap<IpAddr, RateIpNode>,
     next_id: u64,
 }
 
@@ -23,7 +24,7 @@ impl TCPServerCore {
         server_runtime().spawn(async move {
 
             let listener = TcpListener::bind(address).await.unwrap();
-            let mut core = TCPServerCore { listener, lobby_manager: LobbyManagerHandle::new(96, 255, 2), next_id: 0 };
+            let mut core = TCPServerCore { listener, lobby_manager: LobbyManagerHandle::new(96, 255, 2), next_id: 0, rate_limit_cache: HashMap::new() };
             core.listen().await.unwrap();
 
 
@@ -35,8 +36,30 @@ impl TCPServerCore {
 
         loop {
 
-            let (stream, address) = self.listener.accept().await?;
+            let Ok((stream, address)) = self.listener.accept().await else {
+                continue;
+            };
+            
+
+            let node = self.rate_limit_cache.entry(address.ip()).or_insert(EMPTY_IP_NODE);
+
+            if !node.try_pass(Duration::from_secs(1)) {
+
+                continue;
+            }
+
+            if node.get_cache_hit() > 3 {
+                node.set_timeout(Duration::from_millis(10000));
+                
+                println!("[Server] connection refused. {address} is timeouted");
+                continue;
+            }
+
             println!("[Server] New connection from {}", address);
+
+
+
+
             /* Disable Nagle's algorithm: relay traffic is many small, latency-sensitive frames, and
             Nagle combined with delayed ACKs can hold a frame back for ~40ms */
             if let Err(e) = stream.set_nodelay(true) {

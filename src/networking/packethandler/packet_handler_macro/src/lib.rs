@@ -51,7 +51,9 @@ pub fn dispatch_packet_impl(input: TokenStream) -> TokenStream {
                         usize::from_be_bytes(#bytes[cursor..cursor + 8].try_into().unwrap())
                     };
  
-                    let total_size = <#packet>::CAPACITY + dynamic_size;
+                    let Some(total_size) = <#packet>::CAPACITY.checked_add(dynamic_size) else {
+                        return AnyPacket::Kill;
+}                   ;
  
                     if #bytes.len() < total_size {
                         return AnyPacket::None;

@@ -47,31 +47,23 @@ impl TCPClientInstanceHandle {
 impl StreamHandle for TCPClientInstanceHandle {
 
     async fn send(&self, anypacket: AnyPacket) {
-        if self.sender.send(ClientContextInstruction::Packet {anypacket}).await.is_err() {
-            todo!("Handle closed client");
-        }
+        let _ = self.sender.send(ClientContextInstruction::Packet {anypacket}).await;
     }
 
     async fn send_raw(&self, packet: Bytes) {
-        if self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).await.is_err() {
-            todo!("Handle closed client");
-        }
+        let _ = self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).await;
     }
 
     async fn send_awaitable(&self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
+        let _ =  self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).await;
 
-        if self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).await.is_err() {
-            todo!("Handle closed server");
-        }
         r.await.map_err(|e: oneshot::error::RecvError| io::Error::new(io::ErrorKind::Other, e))
     }
 
     async fn close(&self) {
-        if self.sender.send(ClientContextInstruction::Close).await.is_err() {
-            todo!("Handle closed server");
-        }
+        let _ = self.sender.send(ClientContextInstruction::Close).await;
     }
 
     /* Is used when a client gets kicked or the lobby it is in gets closed. The client may already be

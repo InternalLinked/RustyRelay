@@ -2,8 +2,50 @@ use std::{error, fs::read, io::{self, Error}};
 
 use bytes::{Bytes, BytesMut};
 use snow::{Builder, HandshakeState, params::NoiseParams};
-use tokio::net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf}};
-use crate::{networking::{frame_reader::{FramedReader, FramedWriter}, packethandler::packet::MAX_TCP_LENGTH}, util::{EncryptionState, noise_params}};
+use num_enum::TryFromPrimitive;
+use tokio::{io::{AsyncRead, AsyncWrite}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf}}};
+use crate::{networking::{client::RelayHandleError, frame_reader::{FrameError, FramedReader, FramedWriter}, packethandler::packet::MAX_TCP_LENGTH}, util::{EncryptionState, RELAY_VERSION_BYTES, noise_params}};
+
+/* The first frame of every connection, sent unencrypted by the server before the Noise handshake:
+[status: u8][server version: u32 big-endian]
+Never change this layout: clients of every other version must still be able to read it */
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TryFromPrimitive)]
+pub enum HelloStatus {
+    Ok = 0,
+    RateLimited = 1,
+    TooManyConnections = 2,
+}
+
+pub async fn send_hello<W: AsyncWrite + Unpin>(writer: &mut FramedWriter<W>, status: HelloStatus) -> Result<(), FrameError> {
+    let mut hello = [status as u8, 0, 0, 0, 0];
+    hello[1..].copy_from_slice(&RELAY_VERSION_BYTES.to_be_bytes());
+    writer.write_frame(&hello).await
+}
+
+async fn read_hello<R: AsyncRead + Unpin>(reader: &mut FramedReader<R>) -> Result<(), RelayHandleError> {
+    let hello = reader.read_frame().await.map_err(|_| RelayHandleError::HandshakeFailure)?;
+
+    if hello.len() < 5 {
+        return Err(RelayHandleError::HandshakeFailure);
+    }
+
+    match HelloStatus::try_from(hello[0]) {
+        Ok(HelloStatus::Ok) => (),
+        Ok(HelloStatus::RateLimited) => return Err(RelayHandleError::RateLimited),
+        Ok(HelloStatus::TooManyConnections) => return Err(RelayHandleError::TooManyConnections),
+        Err(_) => return Err(RelayHandleError::HandshakeFailure),
+    }
+
+    let server_version = u32::from_be_bytes(hello[1..5].try_into().unwrap());
+
+    /* The lowest 10 bits are the patch version, which may differ */
+    if server_version >> 10 != RELAY_VERSION_BYTES >> 10 {
+        return Err(RelayHandleError::VersionMismatch { server_version });
+    }
+
+    Ok(())
+}
 
 
 #[derive(Debug)]
@@ -77,20 +119,22 @@ pub struct ClientEncryptionLayer {
 
 impl ClientEncryptionLayer {
 
-    pub async fn new(stream: TcpStream) -> Result<(FramedReader<OwnedReadHalf>, FramedWriter<OwnedWriteHalf>, EncryptionHandler), ()> {
+    pub async fn new(stream: TcpStream) -> Result<(FramedReader<OwnedReadHalf>, FramedWriter<OwnedWriteHalf>, EncryptionHandler), RelayHandleError> {
 
         let (reader, writer) = stream.into_split();
         let mut reader = FramedReader::new(reader);
         let mut writer = FramedWriter::new(writer);
+
+        read_hello(&mut reader).await?;
 
         let mut layer = Self {
             encryption_handler: EncryptionHandler::new(),
             encryption_buffer: BytesMut::zeroed(MAX_TCP_LENGTH + 16),
         };
 
-        layer.do_ack(&mut reader, &mut writer).await?;
-        layer.handle_ack(&mut reader, &mut writer).await?;
-        layer.handle_check(&mut reader, &mut writer).await?;
+        layer.do_ack(&mut reader, &mut writer).await.map_err(|_| RelayHandleError::HandshakeFailure)?;
+        layer.handle_ack(&mut reader, &mut writer).await.map_err(|_| RelayHandleError::HandshakeFailure)?;
+        layer.handle_check(&mut reader, &mut writer).await.map_err(|_| RelayHandleError::HandshakeFailure)?;
 
         Ok((reader, writer, layer.encryption_handler))
 
@@ -124,7 +168,7 @@ impl ClientEncryptionLayer {
         let server_public_key = reader.read_frame().await.map_err(|_| ())?;
 
         let mut buf = [0u8; 1024];
-        handshake.read_message(&server_public_key, &mut buf).unwrap();
+        handshake.read_message(&server_public_key, &mut buf).map_err(|_| ())?;
 
         let len = handshake.write_message(&[], &mut self.encryption_buffer).map_err(|_| ())?;
 
@@ -170,6 +214,7 @@ impl ServerEncryptionLayer {
             encryption_buffer: BytesMut::zeroed(MAX_TCP_LENGTH + 16),
         };
 
+        send_hello(&mut writer, HelloStatus::Ok).await.map_err(|_| ())?;
         layer.handle_handshake(&mut reader, &mut writer).await?;
         layer.handle_ack(&mut reader, &mut writer).await?;
 
@@ -231,4 +276,53 @@ impl ServerEncryptionLayer {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn hello_result(frame: &[u8]) -> Result<(), RelayHandleError> {
+        let (client, server) = tokio::io::duplex(64);
+        FramedWriter::new(server).write_frame(frame).await.unwrap();
+        read_hello(&mut FramedReader::new(client)).await
+    }
+
+    fn hello_frame(status: u8, version: u32) -> Vec<u8> {
+        [&[status][..], &version.to_be_bytes()].concat()
+    }
+
+    #[tokio::test]
+    async fn hello_maps_status_and_version() {
+        let own = RELAY_VERSION_BYTES;
+
+        assert!(hello_result(&hello_frame(0, own)).await.is_ok());
+        /* Only the patch version differs */
+        assert!(hello_result(&hello_frame(0, own ^ 1)).await.is_ok());
+
+        let other_minor = own ^ (1 << 10);
+        assert!(matches!(hello_result(&hello_frame(0, other_minor)).await,
+            Err(RelayHandleError::VersionMismatch { server_version }) if server_version == other_minor));
+        assert!(matches!(hello_result(&hello_frame(0, own ^ (1 << 20))).await, Err(RelayHandleError::VersionMismatch { .. })));
+
+        assert!(matches!(hello_result(&hello_frame(1, own)).await, Err(RelayHandleError::RateLimited)));
+        assert!(matches!(hello_result(&hello_frame(2, own)).await, Err(RelayHandleError::TooManyConnections)));
+
+        /* Unknown status and truncated frame */
+        assert!(matches!(hello_result(&hello_frame(200, own)).await, Err(RelayHandleError::HandshakeFailure)));
+        assert!(matches!(hello_result(&[0, 1]).await, Err(RelayHandleError::HandshakeFailure)));
+    }
+
+    #[tokio::test]
+    async fn handshake_succeeds_after_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let (client, server) = tokio::join!(
+            async { ClientEncryptionLayer::new(TcpStream::connect(address).await.unwrap()).await.is_ok() },
+            async { ServerEncryptionLayer::new(listener.accept().await.unwrap().0).await.is_ok() },
+        );
+        assert!(client && server);
+    }
 }

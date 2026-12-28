@@ -4,9 +4,9 @@ pub mod tcp_client_handle;
 use std::{collections::HashMap, net::{IpAddr, Ipv6Addr, SocketAddr}, time::Duration};
 
 use dashmap::DashMap;
-use tokio::{net::TcpListener, runtime::Runtime, time::interval};
+use tokio::{net::{TcpListener, TcpStream}, runtime::Runtime, time::interval};
 
-use crate::{networking::{ratecache::{RateIpNode, RateNode}, server::{lobby_handler::{LobbyManager, LobbyManagerHandle}, tcp::tcp_client_handle::TCPClientInstanceHandle}}, util::{now_ms, server_runtime}};
+use crate::{networking::{encryption_layer::{HelloStatus, send_hello}, frame_reader::FramedWriter, ratecache::{RateIpNode, RateNode}, server::{lobby_handler::{LobbyManager, LobbyManagerHandle}, tcp::tcp_client_handle::TCPClientInstanceHandle}}, util::{now_ms, server_runtime}};
 
 /* Config for the server on how handle connections */
 pub struct TCPIpConfig {
@@ -32,6 +32,16 @@ pub struct TCPServerCore {
     rate_limit_cache: HashMap<IpAddr, RateIpNode>,
     next_id: u64,
 
+}
+
+
+/* Tells the client why it gets refused and closes the connection. Runs on its own task, so it can't
+stall the accept loop. The few bytes always fit into the empty send buffer of a new socket, so the
+task never waits for the client */
+fn reject(stream: TcpStream, status: HelloStatus) {
+    tokio::spawn(async move {
+        let _ = send_hello(&mut FramedWriter::new(stream), status).await;
+    });
 }
 
 
@@ -82,7 +92,7 @@ impl TCPServerCore {
         let node = self.rate_limit_cache.entry(ip).or_insert_with(RateIpNode::new);
 
         if !node.try_pass(self.ip_config.threshold) {
-
+            reject(stream, HelloStatus::RateLimited);
             return Ok(());
         }
 
@@ -90,11 +100,13 @@ impl TCPServerCore {
             node.set_timeout(self.ip_config.time_out);
             
             println!("[Server] connection refused. {ip} is timeouted");
+            reject(stream, HelloStatus::RateLimited);
             return Ok(());
         }
 
         if node.get_connections() >= self.ip_config.open_per_ip {
             println!("[Server] Max connection limit exceeded for {ip} ");
+            reject(stream, HelloStatus::TooManyConnections);
             return Ok(());
         }
         

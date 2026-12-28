@@ -4,6 +4,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{self, Receiver};
 
 use crate::networking::{client::tcp::TCPClientHandle, packethandler::{AnyPacket::{self, LobbyBroadcastPacket, LobbyClosePacket, LobbyCreatePacket, LobbyKickPacket}, packets::{error_packet::SendableError, lobby::{broadcast::LobbyBroadcast, close::LobbyClose, create::LobbyCreate, explicit::LobbyExplicit, join::LobbyJoin, kick::LobbyKick, leave::LobbyLeave}}}, server::{StreamHandle, lobby_handler::LobbyState}};
+use crate::util::{RELAY_VERSION, packed_version_to_str};
 
 pub mod tcp;
 pub mod udp;
@@ -15,6 +16,12 @@ pub enum RelayHandleError {
     HandshakeFailure,
     PipeError,
     InvalidAddress,
+    /* This ip connected too often in a short time */
+    RateLimited,
+    /* This ip already has the maximum amount of open connections */
+    TooManyConnections,
+    /* Major or minor version differ. Use packed_version_to_str to decode server_version */
+    VersionMismatch { server_version: u32 },
 }
 
 impl fmt::Display for RelayHandleError {
@@ -34,6 +41,15 @@ impl fmt::Display for RelayHandleError {
             }
             RelayHandleError::ConnectionClosed => {
                 write!(f, "the connection to the server was closed")
+            }
+            RelayHandleError::RateLimited => {
+                write!(f, "too many connection attempts, try again later")
+            }
+            RelayHandleError::TooManyConnections => {
+                write!(f, "too many open connections from this network")
+            }
+            RelayHandleError::VersionMismatch { server_version } => {
+                write!(f, "server runs version {}, but this client is {RELAY_VERSION}", packed_version_to_str(*server_version))
             }
         }
     }

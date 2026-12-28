@@ -168,7 +168,7 @@ impl TCPClientContext {
         let (sender, receiver) = mpsc::channel::<ClientContextInstruction>(96);
         let client_handle = TCPClientHandle { sender, latency, latency_to_host};
 
-        let (read_half, write_half, encryption_handler) = ClientEncryptionLayer::new(stream).await.map_err(|_| RelayHandleError::HandshakeFailure)?;
+        let (read_half, write_half, encryption_handler) = ClientEncryptionLayer::new(stream).await?;
 
         let mut context = TCPClientContext {
             receiver,

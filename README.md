@@ -136,7 +136,10 @@ It returns a `RelayHandleError` on failure:
 |-------|-------|
 | `InvalidAddress` | The string is not a valid `ip:port` socket address. |
 | `ServerRefusedConnection` | The TCP connection could not be opened. |
-| `HandshakeFailure` | The Noise handshake failed (e.g. version mismatch). |
+| `HandshakeFailure` | The handshake failed (e.g. the server closed the connection midway). |
+| `RateLimited` | Your IP connected too often in a short time. Wait before retrying (30 seconds by default). |
+| `TooManyConnections` | Your IP already has the maximum number of open connections (10 by default). |
+| `VersionMismatch { server_version }` | The server's major or minor version differs from the client's. Decode it with `util::packed_version_to_str`. |
 | `ConnectionClosed` | The server closed the connection. |
 | `PipeError` | Internal channel error. |
 
@@ -343,6 +346,9 @@ Every function that can fail returns a `byte`:
 | `102` | Handshake failure |
 | `103` | Connection closed by peer |
 | `104` | Pipe error |
+| `105` | Rate limited: this IP connected too often |
+| `106` | Too many open connections from this IP |
+| `107` | Version mismatch (see `out_server_version` of `relay_client_connect`) |
 | `110` | Null pointer |
 | `111` | Invalid UTF-8 |
 | `112` | Buffer too small |
@@ -352,7 +358,7 @@ Every function that can fail returns a `byte`:
 
 | Function | Description |
 |----------|-------------|
-| `relay_client_connect(address, out_handle)` | Connect. `address` is a null-terminated UTF-8 string. |
+| `relay_client_connect(address, out_handle, out_server_version)` | Connect. `address` is a null-terminated UTF-8 string. On status `107`, `out_server_version` receives the packed server version (may be null). |
 | `relay_client_create_lobby(handle, out_code, capacity)` | Create a lobby. Writes the 8-byte code into your buffer (capacity ≥ 8). |
 | `relay_client_join_lobby(handle, code, code_len)` | Join with a code (not null-terminated). |
 | `relay_client_leave_lobby(handle)` | Leave the current lobby. |
@@ -395,7 +401,10 @@ unsafe class RelayExample
         fixed (byte* a = addr)
         fixed (RelayClientHandle** h = &handle)
         {
-            byte status = RelayClientNative.relay_client_connect(a, h);
+            uint v = 0;
+            byte status = RelayClientNative.relay_client_connect(a, h, &v);
+            if (status == 107)
+                throw new Exception("server needs version " + (v >> 20) + "." + ((v >> 10) & 0x3FF) + ".x");
             if (status != 255) throw new Exception("connect failed: " + status);
         }
 
@@ -459,6 +468,10 @@ unsafe class RelayExample
   overhead). Use `LobbyBroadcast::MAX_DYNAMIC_SIZE` for the exact limit and split larger data yourself.
 - **Rate limiting**: the server limits how often each packet type may be sent. Exceeding the
   limit returns `RessourceRateLimited`. Spamming broadcasts can get you throttled.
+- **Connection limits**: per IP (per /64 network for IPv6), the server limits how quickly clients may
+  connect and how many connections may be open. The defaults are in `src/networking/server/tcp/mod.rs`.
+- **Versioning**: client and server must have the same major and minor version; the patch version may
+  differ. Bump at least the minor version whenever the protocol changes.
 - **Spoofing protection**: members include their seat id when broadcasting. If the server sees a
   wrong seat id, it disconnects the client.
 - **UDP**: UDP transport is not implemented yet. Everything currently runs over TCP.

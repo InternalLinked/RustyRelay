@@ -23,12 +23,16 @@ namespace RelayClient.Interop
         ///  and writes an opaque handle to `out_handle` on success.
         ///
         ///  Returns `FfiStatus::Ok` (255) on success, otherwise one of the
-        ///  `RelayHandleError`-mapped codes (100-104), `NullPointer` (110),
+        ///  `RelayHandleError`-mapped codes (100-107), `NullPointer` (110),
         ///  `InvalidUtf8` (111), or `PanicCaught` (120). On any error, `*out_handle`
         ///  is set to null.
+        ///
+        ///  On `VersionMismatch` (107) the server's packed version is written to
+        ///  `out_server_version`: major = `v &gt;&gt; 20`, minor = `(v &gt;&gt; 10) &amp; 0x3FF`,
+        ///  patch = `v &amp; 0x3FF`. Otherwise it is left untouched. May be null.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "relay_client_connect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern byte relay_client_connect(byte* address, RelayClientHandle** out_handle);
+        internal static extern byte relay_client_connect(byte* address, RelayClientHandle** out_handle, uint* out_server_version);
 
         /// <summary>
         ///  Creates a lobby and writes the lobby code into the caller-allocated

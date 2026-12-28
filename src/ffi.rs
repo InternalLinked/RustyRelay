@@ -103,6 +103,9 @@ pub enum FfiStatus {
     HandshakeFailure = 102,
     ConnectionClosedByPeer = 103,
     PipeError = 104,
+    RateLimited = 105,
+    TooManyConnections = 106,
+    VersionMismatch = 107,
 
     // --- generic FFI-boundary errors, can happen on any call ---
     NullPointer = 110,
@@ -118,6 +121,9 @@ fn map_relay_handle_error(err: RelayHandleError) -> u8 {
         RelayHandleError::HandshakeFailure => FfiStatus::HandshakeFailure as u8,
         RelayHandleError::ConnectionClosed => FfiStatus::ConnectionClosedByPeer as u8,
         RelayHandleError::PipeError => FfiStatus::PipeError as u8,
+        RelayHandleError::RateLimited => FfiStatus::RateLimited as u8,
+        RelayHandleError::TooManyConnections => FfiStatus::TooManyConnections as u8,
+        RelayHandleError::VersionMismatch { .. } => FfiStatus::VersionMismatch as u8,
     }
 }
 
@@ -237,13 +243,18 @@ impl RelayEvent {
 /// and writes an opaque handle to `out_handle` on success.
 ///
 /// Returns `FfiStatus::Ok` (255) on success, otherwise one of the
-/// `RelayHandleError`-mapped codes (100-104), `NullPointer` (110),
+/// `RelayHandleError`-mapped codes (100-107), `NullPointer` (110),
 /// `InvalidUtf8` (111), or `PanicCaught` (120). On any error, `*out_handle`
 /// is set to null.
+///
+/// On `VersionMismatch` (107) the server's packed version is written to
+/// `out_server_version`: major = `v >> 20`, minor = `(v >> 10) & 0x3FF`,
+/// patch = `v & 0x3FF`. Otherwise it is left untouched. May be null.
 #[unsafe(no_mangle)]
 pub extern "C" fn relay_client_connect(
     address: *const c_char,
     out_handle: *mut *mut RelayClientHandle,
+    out_server_version: *mut u32,
 ) -> u8 {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         if address.is_null() || out_handle.is_null() {
@@ -262,7 +273,14 @@ pub extern "C" fn relay_client_connect(
                 }
                 FfiStatus::Ok as u8
             }
-            Err(err) => map_relay_handle_error(err),
+            Err(err) => {
+                if let RelayHandleError::VersionMismatch { server_version } = err {
+                    if !out_server_version.is_null() {
+                        unsafe { *out_server_version = server_version };
+                    }
+                }
+                map_relay_handle_error(err)
+            }
         }
     }));
 

@@ -61,8 +61,11 @@ impl LobbyLeave {
                     packet.set_awaitable_client();
                     packet.set_nonce(self.get_nonce());
                 }
+                
 
                 client_core.get_client_handle().send(AnyPacket::LobbyCloseSuccessPacket(packet)).await;
+
+                client_core.lobby_state = LobbyState::Alone;
             }
             
         }

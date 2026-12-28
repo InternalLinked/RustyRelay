@@ -35,8 +35,8 @@ pub struct TCPClientInstanceHandle {
 
 impl TCPClientInstanceHandle {
     /* Returns None if the encryption handshake fails or the peer does not complete it in time */
-    pub async fn new(stream: TcpStream, id: u64, lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>) -> Option<Self> {
-        TCPClientContext::instantiate(stream, id, lobby_manager).await
+    pub async fn new(stream: TcpStream, id: u64, lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>, _ip_slot: Arc<()>) -> Option<Self> {
+        TCPClientContext::instantiate(stream, id, lobby_manager, _ip_slot).await
     }
 
     pub fn get_latency(&self) -> u64 {
@@ -129,12 +129,13 @@ impl TCPClientInstanceCore {
 struct TCPClientContext {
     receiver: Receiver<ClientContextInstruction>,
     lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>,
-    latency: Arc<AtomicU64>
+    latency: Arc<AtomicU64>,
+    _ip_slot: Arc<()>
 }
 
 
 impl TCPClientContext {
-    pub async fn instantiate(stream: TcpStream, id: u64, lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>) -> Option<TCPClientInstanceHandle> {
+    pub async fn instantiate(stream: TcpStream, id: u64, lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>, _ip_slot: Arc<()>) -> Option<TCPClientInstanceHandle> {
         /* Handshake first, so nothing gets allocated for peers that never finish it. The timeout stops
         a peer that connects and stays silent from holding the socket (and this task) forever */
         let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, ServerEncryptionLayer::new(stream)).await;
@@ -161,7 +162,8 @@ impl TCPClientContext {
         let mut context = TCPClientContext {
             receiver,
             lobby_manager,
-            latency
+            latency,
+            _ip_slot
         };
 
         let client_handle_clone  = client_handle.clone();

@@ -29,6 +29,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /* How long writing one frame may take. It only takes long if the client stopped reading */
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/* How long a client may go without answering a Ping. TCP alone does not notice a frozen client, or only
+after many minutes. Checked with every Ping (5s), so a client gets closed 15s after its last Pong. A Pong
+arrives shortly after its Ping, with exactly 15s the check would just miss it and take 20s */
+const PONG_TIMEOUT: Duration = Duration::from_secs(14);
+
 #[derive(Default)]
 pub struct ClientStats {
     pub latency: AtomicU64,
@@ -113,13 +118,14 @@ pub struct TCPClientInstanceCore {
     pub lobby_state: ServerLobbyState,
     pub stats: Arc<ClientStats>,
     pub last_ping_timestamp: u64,
+    pub last_pong_timestamp: u64,
 
 }
 
 impl TCPClientInstanceCore {
     pub fn new(client_handle: TCPClientInstanceHandle, stats: Arc<ClientStats>) -> Self {
 
-        Self {client_handle, awaitable_cache: Slab::new(), lobby_state: ServerLobbyState::Alone, write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH), stats, last_ping_timestamp: 0}
+        Self {client_handle, awaitable_cache: Slab::new(), lobby_state: ServerLobbyState::Alone, write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH), stats, last_ping_timestamp: 0, last_pong_timestamp: now_ms()}
     }
 
     pub fn get_client_handle(&mut self) -> &mut TCPClientInstanceHandle {
@@ -234,7 +240,14 @@ impl TCPClientContext {
     }
 
     fn handle_tick(&mut self) -> ServerCallback {
-        self.core.last_ping_timestamp = now_ms();
+        let now = now_ms();
+
+        if now.saturating_sub(self.core.last_pong_timestamp) >= PONG_TIMEOUT.as_millis() as u64 {
+            println!("[Server] Id: {} does not answer pings, closing connection", self.core.client_handle.get_id());
+            return ServerCallback::Kill;
+        }
+
+        self.core.last_ping_timestamp = now;
         self.core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
         ServerCallback::Pass
     }

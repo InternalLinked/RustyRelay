@@ -38,6 +38,7 @@ impl Pong {
         let now = now_ms();
         let latency = now.saturating_sub(client_core.last_ping_timestamp);
         
+        client_core.last_pong_timestamp = now;
         client_core.stats.latency.store(latency, std::sync::atomic::Ordering::Relaxed);
 
         ServerCallback::Pass

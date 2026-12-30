@@ -110,7 +110,7 @@ fn host_disconnect_closes_lobby() {
     });
 }
 
-/* Everyone sends at the same time. 100 stays below the rate limit of LobbyBroadcast (120) */
+/* Everyone sends a burst at the same time. Broadcasts have no rate limit, so none may get lost */
 #[test]
 fn simultaneous_broadcasts_all_arrive() {
     with_timeout(|| {
@@ -121,9 +121,9 @@ fn simultaneous_broadcasts_all_arrive() {
         a.join_lobby(code.clone()).unwrap();
         b.join_lobby(code).unwrap();
 
-        let threads: Vec<_> = [(host, 200), (a, 100), (b, 100)].into_iter().map(|(mut client, expected)| {
+        let threads: Vec<_> = [(host, 1000), (a, 500), (b, 500)].into_iter().map(|(mut client, expected)| {
             std::thread::spawn(move || {
-                for _ in 0..100 {
+                for _ in 0..500 {
                     client.broadcast_lobby(Bytes::from_static(b"x")).unwrap();
                 }
                 let mut received = 0;
@@ -149,7 +149,7 @@ fn client_without_polling_does_not_hang() {
 
         member.join_lobby(host.create_lobby().unwrap()).unwrap();
 
-        /* Stays below the rate limit of LobbyBroadcast (120) */
+        /* More events than the bounded queue of the client could hold before (96) */
         for _ in 0..110 {
             host.broadcast_lobby(Bytes::from_static(b"x")).unwrap();
         }

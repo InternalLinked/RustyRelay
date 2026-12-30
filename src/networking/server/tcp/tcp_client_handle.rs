@@ -49,8 +49,9 @@ impl TCPClientInstanceHandle {
         TCPClientContext::instantiate(stream, id, lobbies, _ip_slot).await
     }
 
-    pub fn get_latency(&self) -> u64 {
-        self.stats.latency.load(std::sync::atomic::Ordering::Relaxed)
+
+    pub fn get_stats_atomic(&self) -> Arc<ClientStats> {
+        self.stats.clone()
     }
 
     fn queue(&self, instruction: ClientContextInstruction) {

@@ -467,7 +467,8 @@ unsafe class RelayExample
 - **Max payload**: a single message must fit into one Noise frame (max 65535 bytes including
   overhead). Use `LobbyBroadcast::MAX_DYNAMIC_SIZE` for the exact limit and split larger data yourself.
 - **Rate limiting**: the server limits how often each packet type may be sent. Exceeding the
-  limit returns `RessourceRateLimited`. Spamming broadcasts can get you throttled.
+  limit returns `RessourceRateLimited`. Broadcasts have no such limit, so none of them gets dropped silently.
+- **Byte limit**: a client that sends more than `DEFAULT_MAX_BYTES_PER_SECOND` (1 MB) gets disconnected.
 - **Connection limits**: per IP (per /64 network for IPv6), the server limits how quickly clients may
   connect and how many connections may be open. The defaults are in `src/networking/server/tcp/mod.rs`.
 - **Versioning**: client and server must have the same major and minor version; the patch version may

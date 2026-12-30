@@ -134,6 +134,10 @@ impl TCPClientHandle {
         self.latency.load(Ordering::Relaxed)
     }
 
+    pub fn get_latency_to_host(&self) -> u64 {
+        self.latency.load(Ordering::Relaxed) + self.latency_to_host.load(Ordering::Relaxed)
+    }
+
 }
 
 

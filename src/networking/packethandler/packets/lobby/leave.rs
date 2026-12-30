@@ -93,7 +93,7 @@ impl LobbyLeaveSuccess {
     pub async fn on_trigger_client_tcp(&self, client_core: &mut TCPClientCore) -> ClientCallback{
         
         client_core.lobby_state = LobbyState::Alone;
-        let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbySeatChanged { seat_id: 0}).await;
+        let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbySeatChanged { seat_id: 0});
 
         ClientCallback::Pass
     }
@@ -117,7 +117,7 @@ impl LobbyLeftEvent {
         match client_core.lobby_state {
             LobbyState::Host { lobby_id: _, code: _ } => {
 
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyLeft { author_id: self.read_seat_id() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyLeft { author_id: self.read_seat_id() });
 
             },
             LobbyState::Member { lobby_id, seat_id }=> {
@@ -126,7 +126,7 @@ impl LobbyLeftEvent {
                     return ClientCallback::Pass;
                 }
 
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyLeft { author_id: self.read_seat_id() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyLeft { author_id: self.read_seat_id() });
             },
 
             _ => ()

@@ -1,7 +1,7 @@
 use std::{error::Error, fmt, net::SocketAddr};
 
 use bytes::Bytes;
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::networking::{client::tcp::TCPClientHandle, packethandler::{AnyPacket::{self, LobbyBroadcastPacket, LobbyClosePacket, LobbyCreatePacket, LobbyKickPacket}, packets::{error_packet::SendableError, lobby::{broadcast::LobbyBroadcast, close::LobbyClose, create::LobbyCreate, explicit::LobbyExplicit, join::LobbyJoin, kick::LobbyKick, leave::LobbyLeave}}}, server::lobby_handler::LobbyState};
 use crate::util::{RELAY_VERSION, packed_version_to_str};
@@ -72,7 +72,7 @@ pub struct RelayClient {
 
     tcp_client: TCPClientHandle,
     lobby_state: LobbyState,
-    broadcast_reader: Receiver<RelayClientCallback>
+    broadcast_reader: UnboundedReceiver<RelayClientCallback>
 }
 
 
@@ -82,7 +82,9 @@ impl RelayClient {
 
         let address: SocketAddr = address.parse().map_err(|_| RelayHandleError::InvalidAddress)?;
 
-        let (sender, broadcast_reader) = mpsc::channel::<RelayClientCallback>(96);
+        /* shortcut: nothing limits the queue, events pile up in memory if poll_event is never called.
+        Add a limit if that becomes a problem */
+        let (sender, broadcast_reader) = mpsc::unbounded_channel::<RelayClientCallback>();
 
         let tcp_client = TCPClientHandle::new(address, sender)?;
         

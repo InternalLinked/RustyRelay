@@ -28,7 +28,7 @@ fn main() {
     
 
 
-    /*let (sender, receiver) = mpsc::channel::<networking::server::udp::UDPCoreInstruction>(96);
+    /*let (sender, receiver) = mpsc::unbounded_channel::<networking::server::udp::UDPCoreInstruction>();
 
 
     let listener = StdUdpSocket::bind("127.0.0.1:25565").unwrap(); -

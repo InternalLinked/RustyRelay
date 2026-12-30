@@ -93,7 +93,7 @@ impl LobbyClientKick {
 
     pub async fn on_trigger_client_tcp(&self, client_core: &mut TCPClientCore) -> ClientCallback{
         
-        let _ = client_core.relay_callback_writer.send(crate::networking::client::RelayClientCallback::LobbyKicked).await;
+        let _ = client_core.relay_callback_writer.send(crate::networking::client::RelayClientCallback::LobbyKicked);
 
         client_core.lobby_state = LobbyState::Alone;
 

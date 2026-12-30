@@ -1,6 +1,6 @@
 use std::io;
 
-use tokio::{net::{UdpSocket}, sync::mpsc::Receiver};
+use tokio::{net::{UdpSocket}, sync::mpsc::UnboundedReceiver};
 
 use crate::{networking::packethandler::packet::MAX_UDP_LENGTH, util::server_runtime};
 mod udp_client_handle;
@@ -12,14 +12,14 @@ pub enum UDPCoreInstruction {
 
 pub struct UDPServerCore {
     listener: UdpSocket,
-    receiver: Receiver<UDPCoreInstruction>,
+    receiver: UnboundedReceiver<UDPCoreInstruction>,
     buffer: [u8; MAX_UDP_LENGTH]
 }
 
 impl UDPServerCore {
 
 
-    pub fn create(listener: StdUdpSocket, receiver: Receiver<UDPCoreInstruction>) -> io::Result<()> {
+    pub fn create(listener: StdUdpSocket, receiver: UnboundedReceiver<UDPCoreInstruction>) -> io::Result<()> {
 
         listener.set_nonblocking(true).unwrap();
          

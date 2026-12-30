@@ -50,7 +50,7 @@ impl LobbyExplicit {
         
         match client_core.lobby_state {
             LobbyState::Member { lobby_id, seat_id } => {
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::Broadcast { author_id: 0, buffer: self.get_dynamic().clone() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::Broadcast { author_id: 0, buffer: self.get_dynamic().clone() });
             },
             _ => ()
 

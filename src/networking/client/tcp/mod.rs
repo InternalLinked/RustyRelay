@@ -8,7 +8,7 @@ use std::thread;
 use bytes::{Buf, Bytes, BytesMut, buf};
 use slab::Slab;
 use tokio::time::interval;
-use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, Receiver, Sender}, oneshot}};
+use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
 
 use crate::networking::client::{RelayClientCallback, RelayHandleError};
 use crate::networking::encryption_layer::{ClientEncryptionLayer, EncryptionHandler};
@@ -23,7 +23,7 @@ use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, pac
 pub struct TCPClientCore {
 
     client_handle: TCPClientHandle,
-    pub relay_callback_writer: Sender<RelayClientCallback>,
+    pub relay_callback_writer: UnboundedSender<RelayClientCallback>,
     pub lobby_state: LobbyState,
     pub last_ping_timestamp: u64,
     pub latency: Arc<AtomicU64>,
@@ -32,7 +32,7 @@ pub struct TCPClientCore {
 }
 
 impl TCPClientCore {
-    pub fn new(client_handle: TCPClientHandle, relay_callback_writer: Sender<RelayClientCallback>, latency: Arc<AtomicU64>, latency_to_host: Arc<AtomicU64>) -> Self {
+    pub fn new(client_handle: TCPClientHandle, relay_callback_writer: UnboundedSender<RelayClientCallback>, latency: Arc<AtomicU64>, latency_to_host: Arc<AtomicU64>) -> Self {
 
         Self {client_handle, lobby_state: LobbyState::Alone, relay_callback_writer, last_ping_timestamp: 0, latency, latency_to_host}
     }
@@ -46,21 +46,21 @@ impl TCPClientCore {
 
 #[derive(Clone)]
 pub struct TCPClientHandle {
-    sender: Sender<ClientContextInstruction>,
+    sender: UnboundedSender<ClientContextInstruction>,
     latency: Arc<AtomicU64>,
     latency_to_host: Arc<AtomicU64>
 }
 
 impl TCPClientHandle {
 
-    pub async fn send(&self, anypacket: AnyPacket) {
-        if self.sender.send(ClientContextInstruction::Packet {anypacket}).await.is_err() {
+    pub fn send(&self, anypacket: AnyPacket) {
+        if self.sender.send(ClientContextInstruction::Packet {anypacket}).is_err() {
             todo!("Handle closed client");
         }
     }
 
-    pub async fn send_raw(&self, packet: Bytes) {
-        if self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).await.is_err() {
+    pub fn send_raw(&self, packet: Bytes) {
+        if self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).is_err() {
             todo!("Handle closed client");
         }
     }
@@ -69,14 +69,14 @@ impl TCPClientHandle {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
 
-        if self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).await.is_err() {
+        if self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).is_err() {
             todo!("Handle closed client");
         }
         r.await.map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
-    pub async fn close(&self) {
-        if self.sender.send(ClientContextInstruction::Close).await.is_err() {
+    pub fn close(&self) {
+        if self.sender.send(ClientContextInstruction::Close).is_err() {
             todo!("Handle closed client");
         }
     }
@@ -85,7 +85,7 @@ impl TCPClientHandle {
 
 
 impl TCPClientHandle {
-    pub fn new(address: SocketAddr, relay_callback_writer: Sender<RelayClientCallback>) -> Result<TCPClientHandle, RelayHandleError> {
+    pub fn new(address: SocketAddr, relay_callback_writer: UnboundedSender<RelayClientCallback>) -> Result<TCPClientHandle, RelayHandleError> {
         let (sender, receiver) = oneshot::channel::<Result<TCPClientHandle, RelayHandleError>>();
 
         client_runtime().spawn(async move {
@@ -118,7 +118,7 @@ impl TCPClientHandle {
     }
 
     pub fn blocking_send(&mut self, anypacket: AnyPacket) -> io::Result<()> {
-        self.sender.blocking_send(ClientContextInstruction::Packet {anypacket})
+        self.sender.send(ClientContextInstruction::Packet {anypacket})
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
@@ -126,22 +126,19 @@ impl TCPClientHandle {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
 
-        if self.sender.blocking_send(ClientContextInstruction::Awaitable{anypacket, sender}).is_err() {
+        if self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).is_err() {
             todo!("Handle closed client");
         }
         r.blocking_recv().map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
     pub fn blocking_close(&mut self) -> io::Result<()>{
-        self.sender.blocking_send(ClientContextInstruction::Close).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+        self.sender.send(ClientContextInstruction::Close).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
-    /* Non-blocking close for use in Drop: blocking_send would panic inside a runtime and could hang on a full channel */
+    /* Close for use in Drop: the connection may already be gone, so a closed channel is ignored */
     pub fn close_detached(&self) {
-        let sender = self.sender.clone();
-        client_runtime().spawn(async move {
-            let _ = sender.send(ClientContextInstruction::Close).await;
-        });
+        let _ = self.sender.send(ClientContextInstruction::Close);
     }
 
     pub fn get_latency(&self) -> u64 {
@@ -152,13 +149,15 @@ impl TCPClientHandle {
 
 
 struct TCPClientContext {
-    receiver: Receiver<ClientContextInstruction>,
+    receiver: UnboundedReceiver<ClientContextInstruction>,
     awaitable_cache: Slab<oneshot::Sender<AnyPacket>>,
 }
 
 impl TCPClientContext {
-    pub async fn instantiate(stream: TcpStream, relay_callback_writer: Sender<RelayClientCallback>, latency: Arc<AtomicU64>, latency_to_host: Arc<AtomicU64>) -> Result<TCPClientHandle, RelayHandleError>{
-        let (sender, receiver) = mpsc::channel::<ClientContextInstruction>(96);
+    pub async fn instantiate(stream: TcpStream, relay_callback_writer: UnboundedSender<RelayClientCallback>, latency: Arc<AtomicU64>, latency_to_host: Arc<AtomicU64>) -> Result<TCPClientHandle, RelayHandleError>{
+        /* Has to be unbounded, as the run loop also sends into its own queue (e.g. Ping and Pong). With a
+        full bounded queue it would wait for itself forever */
+        let (sender, receiver) = mpsc::unbounded_channel::<ClientContextInstruction>();
         let client_handle = TCPClientHandle { sender, latency, latency_to_host};
 
         let (read_half, write_half, encryption_handler) = ClientEncryptionLayer::new(stream).await?;
@@ -178,7 +177,7 @@ impl TCPClientContext {
         Ok(client_handle)
     }
 
-    pub async fn run(&mut self, client_handle: TCPClientHandle, mut read_half: FramedReader<OwnedReadHalf>, mut write_half: FramedWriter<OwnedWriteHalf>, mut encryption_handler: EncryptionHandler, relay_callback_writer: Sender<RelayClientCallback>) {
+    pub async fn run(&mut self, client_handle: TCPClientHandle, mut read_half: FramedReader<OwnedReadHalf>, mut write_half: FramedWriter<OwnedWriteHalf>, mut encryption_handler: EncryptionHandler, relay_callback_writer: UnboundedSender<RelayClientCallback>) {
         /* Really ugly code here but rusts burrowchecker forces me to do this */
 
         let mut write_buffer = BytesMut::with_capacity(MAX_TCP_LENGTH);
@@ -199,7 +198,7 @@ impl TCPClientContext {
                     
                     core.last_ping_timestamp = now;
 
-                    core.client_handle.send(AnyPacket::PingPacket(Ping::new())).await;
+                    core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
 
                 }
 

@@ -69,7 +69,7 @@ impl LobbyJoinSuccess {
     pub async fn on_trigger_client_tcp(&self, client_core: &mut TCPClientCore) -> ClientCallback{
 
         client_core.lobby_state = LobbyState::Member { lobby_id: self.read_lobby_id(), seat_id: self.read_seat_id() };
-        let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbySeatChanged { seat_id: self.read_seat_id()}).await;
+        let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbySeatChanged { seat_id: self.read_seat_id()});
         
         ClientCallback::Pass
     }
@@ -91,7 +91,7 @@ impl LobbyJoinedEvent {
         match client_core.lobby_state {
             LobbyState::Host { lobby_id: _, code: _ } => {
 
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() });
 
             },
             LobbyState::Member { lobby_id, seat_id }=> {
@@ -100,7 +100,7 @@ impl LobbyJoinedEvent {
                     return ClientCallback::Pass;
                 }
 
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() });
             },
 
             _ => ()

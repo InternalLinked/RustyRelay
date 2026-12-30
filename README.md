@@ -228,8 +228,8 @@ Important:
   is closed.
 - The local lobby state (e.g. switching back to "not in a lobby" after a kick) is updated
   **while polling**. Keep polling so `is_host()` and the other calls stay accurate.
-- Events are buffered in a channel with room for 96 entries. If you stop polling, the client's
-  network task eventually stalls, so poll continuously.
+- Events are buffered in an unbounded queue. If you stop polling, the client keeps working, but
+  the events pile up in memory, so poll continuously.
 - `poll_event` takes `&mut self`, like the send methods. In Rust you can't call it from a
   separate thread while other methods run on the same client, so build your loop around
   it (e.g. poll on one thread and send from the same thread when events arrive).

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut, buf};
 use slab::Slab;
 use snow::{Builder, error};
 use tokio::io::AsyncWriteExt;
-use tokio::time::{Interval, interval};
+use tokio::time::{Instant, Interval, interval};
 use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
 
 use crate::networking::client::tcp::TCPClientHandle;
@@ -19,7 +19,7 @@ use crate::networking::packethandler::packets::lobby::leave::LobbyLeftEvent;
 use crate::networking::packethandler::packets::ping::{Ping, Pong};
 use crate::networking::ratecache::RateCache;
 use crate::networking::server::lobby_handler::ServerLobbyState;
-use crate::util::{ClientContextInstruction, mono_epoch, now_ms};
+use crate::util::{ClientContextInstruction, DEFAULT_MAX_BYTES_PER_SECOND, mono_epoch, now_ms};
 use crate::util::EncryptionState::{Handshake, Unsecure};
 use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}, server::{StreamHandle, lobby_handler::LobbyDirectory}}, util::ServerCallback};
 
@@ -139,7 +139,7 @@ struct TCPClientContext {
     rate_limiter: RateCache,
     ticker: Interval,
     /* Start of the current window in ms (see now_ms) and the bytes received in it */
-    window_start: u64,
+    window_start: Instant,
     bytes_in_window: usize,
     lobbies: Arc<LobbyDirectory>,
     _ip_slot: Arc<()>,
@@ -180,7 +180,7 @@ impl TCPClientContext {
             read_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH),
             rate_limiter: RateCache::new(),
             ticker: interval(Duration::from_secs(5)),
-            window_start: now_ms(),
+            window_start: Instant::now(),
             bytes_in_window: 0,
             lobbies,
             _ip_slot,
@@ -214,8 +214,22 @@ impl TCPClientContext {
 
     /* Returning Kill ends the loop, which drops both socket halves and closes the connection */
     async fn handle_frame(&mut self, frame: Result<Bytes, FrameError>) -> ServerCallback {
+
         let buffer = match frame {
-            Ok(buffer) => buffer,
+            Ok(buffer) => {
+
+                if self.window_start.elapsed() >= Duration::from_secs(1) {
+                    self.window_start = Instant::now();
+                    self.bytes_in_window = 0;
+                }
+                
+                if self.bytes_in_window >= DEFAULT_MAX_BYTES_PER_SECOND {
+                    return ServerCallback::Kill;
+                }
+                self.bytes_in_window += buffer.len();
+                buffer
+
+            },
             /* An oversized frame is a protocol violation, so it gets logged explicitly */
             Err(FrameError::FrameTooLarge(len)) => {
                 println!("[Server] Id: {} sent oversized frame ({len} bytes), closing connection", self.core.client_handle.get_id());

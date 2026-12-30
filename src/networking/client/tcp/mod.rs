@@ -51,34 +51,26 @@ pub struct TCPClientHandle {
     latency_to_host: Arc<AtomicU64>
 }
 
+/* Every send returns an error if the connection is closed */
 impl TCPClientHandle {
 
-    pub fn send(&self, anypacket: AnyPacket) {
-        if self.sender.send(ClientContextInstruction::Packet {anypacket}).is_err() {
-            todo!("Handle closed client");
-        }
+    pub fn send(&self, anypacket: AnyPacket) -> io::Result<()> {
+        self.sender.send(ClientContextInstruction::Packet {anypacket}).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
-    pub fn send_raw(&self, packet: Bytes) {
-        if self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).is_err() {
-            todo!("Handle closed client");
-        }
+    pub fn send_raw(&self, packet: Bytes) -> io::Result<()> {
+        self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
     pub async fn send_awaitable(&self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
-
-        if self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).is_err() {
-            todo!("Handle closed client");
-        }
+        self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         r.await.map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
-    pub fn close(&self) {
-        if self.sender.send(ClientContextInstruction::Close).is_err() {
-            todo!("Handle closed client");
-        }
+    pub fn close(&self) -> io::Result<()> {
+        self.sender.send(ClientContextInstruction::Close).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 }
 
@@ -125,10 +117,7 @@ impl TCPClientHandle {
     pub fn blocking_send_awaitable(&mut self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
-
-        if self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).is_err() {
-            todo!("Handle closed client");
-        }
+        self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         r.blocking_recv().map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
@@ -206,7 +195,7 @@ impl TCPClientContext {
 
     fn handle_tick(&mut self) -> ClientCallback {
         self.core.last_ping_timestamp = now_ms();
-        self.core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
+        let _ = self.core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
         ClientCallback::Pass
     }
 

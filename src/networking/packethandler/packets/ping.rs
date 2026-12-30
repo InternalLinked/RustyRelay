@@ -20,7 +20,7 @@ impl Ping {
 
     pub async fn on_trigger_client_tcp(&self, client_core: &mut TCPClientCore) -> ClientCallback{
         
-        client_core.get_client_handle().send(AnyPacket::PongPacket(Pong::new()));
+        let _ = client_core.get_client_handle().send(AnyPacket::PongPacket(Pong::new()));
 
         ClientCallback::Pass
     }

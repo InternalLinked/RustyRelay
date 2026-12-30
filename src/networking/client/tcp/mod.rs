@@ -7,12 +7,12 @@ use std::thread;
 
 use bytes::{Buf, Bytes, BytesMut, buf};
 use slab::Slab;
-use tokio::time::interval;
+use tokio::time::{Interval, interval};
 use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
 
 use crate::networking::client::{RelayClientCallback, RelayHandleError};
 use crate::networking::encryption_layer::{ClientEncryptionLayer, EncryptionHandler};
-use crate::networking::frame_reader::{FramedReader, FramedWriter};
+use crate::networking::frame_reader::{FrameError, FramedReader, FramedWriter};
 use crate::networking::packethandler::TCPClientPacketHandler;
 use crate::networking::packethandler::packets::ping::Ping;
 use crate::networking::server::lobby_handler::LobbyState;
@@ -148,139 +148,116 @@ impl TCPClientHandle {
 }
 
 
+/* Everything the task of a connection needs. Packets only get to see the core, not the socket or the
+encryption */
 struct TCPClientContext {
+    core: TCPClientCore,
     receiver: UnboundedReceiver<ClientContextInstruction>,
     awaitable_cache: Slab<oneshot::Sender<AnyPacket>>,
+    read_half: FramedReader<OwnedReadHalf>,
+    write_half: FramedWriter<OwnedWriteHalf>,
+    encryption_handler: EncryptionHandler,
+    read_buffer: BytesMut,
+    write_buffer: BytesMut,
+    ticker: Interval,
 }
 
 impl TCPClientContext {
     pub async fn instantiate(stream: TcpStream, relay_callback_writer: UnboundedSender<RelayClientCallback>, latency: Arc<AtomicU64>, latency_to_host: Arc<AtomicU64>) -> Result<TCPClientHandle, RelayHandleError>{
+        let (read_half, write_half, encryption_handler) = ClientEncryptionLayer::new(stream).await?;
+
         /* Has to be unbounded, as the run loop also sends into its own queue (e.g. Ping and Pong). With a
         full bounded queue it would wait for itself forever */
         let (sender, receiver) = mpsc::unbounded_channel::<ClientContextInstruction>();
-        let client_handle = TCPClientHandle { sender, latency, latency_to_host};
+        let client_handle = TCPClientHandle { sender, latency: latency.clone(), latency_to_host: latency_to_host.clone() };
 
-        let (read_half, write_half, encryption_handler) = ClientEncryptionLayer::new(stream).await?;
-
-        let mut context = TCPClientContext {
+        let context = TCPClientContext {
+            core: TCPClientCore::new(client_handle.clone(), relay_callback_writer, latency, latency_to_host),
             receiver,
             awaitable_cache: Slab::new(),
-            
+            read_half,
+            write_half,
+            encryption_handler,
+            read_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH),
+            write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH),
+            ticker: interval(Duration::from_secs(5)),
         };
 
-        let client_handle_clone = client_handle.clone();
-
-        tokio::spawn(async move {
-            context.run(client_handle_clone, read_half, write_half, encryption_handler, relay_callback_writer).await;
-        });
+        tokio::spawn(context.run());
 
         Ok(client_handle)
     }
 
-    pub async fn run(&mut self, client_handle: TCPClientHandle, mut read_half: FramedReader<OwnedReadHalf>, mut write_half: FramedWriter<OwnedWriteHalf>, mut encryption_handler: EncryptionHandler, relay_callback_writer: UnboundedSender<RelayClientCallback>) {
-        /* Really ugly code here but rusts burrowchecker forces me to do this */
-
-        let mut write_buffer = BytesMut::with_capacity(MAX_TCP_LENGTH);
-        let mut read_buffer = BytesMut::with_capacity(MAX_TCP_LENGTH);
-
-        let latency = client_handle.latency.clone();
-        let latency_to_host = client_handle.latency_to_host.clone();
-
-        let mut core = TCPClientCore::new(client_handle, relay_callback_writer, latency, latency_to_host);
-        
-        let mut ticker = interval(Duration::from_secs(5));
-
+    async fn run(mut self) {
         loop {
-             tokio::select! {
-                _ = ticker.tick() => {
-                    
-                    let now = now_ms();
-                    
-                    core.last_ping_timestamp = now;
+            let result = tokio::select! {
+                _ = self.ticker.tick() => self.handle_tick(),
+                frame = self.read_half.read_frame() => self.handle_frame(frame).await,
+                instruction = self.receiver.recv() => self.handle_instruction(instruction).await,
+            };
 
-                    core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
-
-                }
-
-                callback = read_half.read_frame() => {
-
-                    let Ok(buffer) = callback else {
-                        break;
-                    };
-
-                    let Ok(len) = encryption_handler.decrypt(&buffer, &mut read_buffer) else {
-                        println!("[Client] Decryption error");
-                        break;
-                    };
-
-                    match TCPClientPacketHandler::handle_packet(&mut read_buffer.split_to(len), &mut core, &mut self.awaitable_cache).await {
-                        ClientCallback::Kill => {
-                            println!("[Client] Handler instructed to kill.");
-                            break;
-                        },
-                        _ => ()
-                    }
-
-                }
-
-                instruction = self.receiver.recv() => {
-                    let Some(instruction) = instruction else {
-                        break;
-                    };
-                    
-                    match instruction {
-                        
-                        ClientContextInstruction::Packet {mut anypacket} => {
-                            
-                            let encoded = anypacket.encode(&mut write_buffer).unwrap();
-                            //write_buffer.resize(MAX_TCP_LENGTH, 0);
-                            let Ok(len) = encryption_handler.encrypt(&encoded, &mut write_buffer) else {
-                                println!("[Client] Encryption error.");
-                                break;
-                            };
-
-                            let Ok(()) = write_half.write_frame(&mut write_buffer.split_to(len).freeze()).await else {
-                                println!("[Client] Write error");
-                                break;
-                            };
-                            
-
-                        },
-                        
-
-                        ClientContextInstruction::Awaitable {mut anypacket, sender} => {
-                            let key = self.awaitable_cache.insert(sender);
-
-                            let encoded = anypacket.encode_awaitable_client(&mut write_buffer, key as u64).unwrap();
-                            
-                            let Ok(len) = encryption_handler.encrypt(&encoded, &mut write_buffer) else {
-                                println!("[Client] Encryption error.");
-                                break;
-                            };
-
-                            let Ok(()) = write_half.write_frame(&mut write_buffer.split_to(len).freeze()).await else {
-                                println!("[Client] Write error");
-                                break;
-                            };
-
-                        }
-
-                        ClientContextInstruction::RawPacket {raw_packet: _} => (),
-
-                        ClientContextInstruction::Close => {
-                            break;
-                        },
-
-                        _ => ()
-                        
-                    }
-                }
-
+            if let ClientCallback::Kill = result {
+                break;
             }
         }
 
         println!("[Client] Close");
-        
     }
 
+    fn handle_tick(&mut self) -> ClientCallback {
+        self.core.last_ping_timestamp = now_ms();
+        self.core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
+        ClientCallback::Pass
+    }
+
+    /* Returning Kill ends the loop, which drops both socket halves and closes the connection */
+    async fn handle_frame(&mut self, frame: Result<Bytes, FrameError>) -> ClientCallback {
+        let Ok(buffer) = frame else {
+            return ClientCallback::Kill;
+        };
+
+        let Ok(len) = self.encryption_handler.decrypt(&buffer, &mut self.read_buffer) else {
+            println!("[Client] Decryption error");
+            return ClientCallback::Kill;
+        };
+
+        let result = TCPClientPacketHandler::handle_packet(&mut self.read_buffer.split_to(len), &mut self.core, &mut self.awaitable_cache).await;
+        if let ClientCallback::Kill = result {
+            println!("[Client] Handler instructed to kill.");
+        }
+
+        result
+    }
+
+    async fn handle_instruction(&mut self, instruction: Option<ClientContextInstruction>) -> ClientCallback {
+        match instruction {
+            Some(ClientContextInstruction::Packet { mut anypacket }) => {
+                let encoded = anypacket.encode(&mut self.write_buffer).unwrap();
+                self.write(encoded).await
+            }
+            Some(ClientContextInstruction::Awaitable { mut anypacket, sender }) => {
+                let key = self.awaitable_cache.insert(sender);
+                let encoded = anypacket.encode_awaitable_client(&mut self.write_buffer, key as u64).unwrap();
+                self.write(encoded).await
+            }
+            /* Only the server uses these */
+            Some(ClientContextInstruction::RawPacket { .. } | ClientContextInstruction::ResetLobbyState) => ClientCallback::Pass,
+            Some(ClientContextInstruction::Close) | None => ClientCallback::Kill,
+        }
+    }
+
+    /* Encrypts an encoded packet and writes it to the socket */
+    async fn write(&mut self, packet: Bytes) -> ClientCallback {
+        let Ok(len) = self.encryption_handler.encrypt(&packet, &mut self.write_buffer) else {
+            println!("[Client] Encryption error.");
+            return ClientCallback::Kill;
+        };
+
+        let Ok(()) = self.write_half.write_frame(&mut self.write_buffer.split_to(len)).await else {
+            println!("[Client] Write error");
+            return ClientCallback::Kill;
+        };
+
+        ClientCallback::Pass
+    }
 }

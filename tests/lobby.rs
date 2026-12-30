@@ -1,6 +1,6 @@
 //! Runs the relay on localhost and talks to it with real, encrypted connections.
 
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -157,5 +157,54 @@ fn client_without_polling_does_not_hang() {
         assert_eq!(host.kick_client(9), Err(SendableError::SeatNotFound));
 
         member.leave_lobby().unwrap();
+    });
+}
+
+/* Connects through a proxy. Shutting down the returned stream cuts the connection to the relay */
+fn connect_with_cable(address: &str) -> (RelayClient, TcpStream) {
+    drop(connect(address)); /* wait until the relay is up */
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy.local_addr().unwrap().to_string();
+    let address = address.to_string();
+
+    let cable = std::thread::spawn(move || {
+        let (client, _) = proxy.accept().unwrap();
+        let relay = TcpStream::connect(address).unwrap();
+        let cable = client.try_clone().unwrap();
+
+        for (mut from, mut to) in [(client.try_clone().unwrap(), relay.try_clone().unwrap()), (relay, client)] {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Both);
+            });
+        }
+        cable
+    });
+
+    (RelayClient::connect(&proxy_address).unwrap(), cable.join().unwrap())
+}
+
+#[test]
+fn lost_connection_returns_errors() {
+    with_timeout(|| {
+        let address = start_server();
+        let (mut host, host_cable) = connect_with_cable(&address);
+        let (mut alone, alone_cable) = connect_with_cable(&address);
+        host.create_lobby().unwrap();
+
+        for (client, cable) in [(&mut host, host_cable), (&mut alone, alone_cable)] {
+            cable.shutdown(Shutdown::Both).unwrap();
+            assert!(client.poll_event().is_none());
+        }
+
+        let closed = Err(SendableError::ConnectionClose);
+        assert_eq!(alone.create_lobby().map(|_| ()), closed);
+        assert_eq!(alone.join_lobby("ABCDEFGH".into()), closed);
+        assert_eq!(host.broadcast_lobby(Bytes::from_static(b"x")), closed);
+        assert_eq!(host.send_explicit_lobby(1, Bytes::from_static(b"x")), closed);
+        assert_eq!(host.kick_client(1), closed);
+        assert_eq!(host.leave_lobby(), closed);
+        assert_eq!(host.close_lobby(), closed);
     });
 }

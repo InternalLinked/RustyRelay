@@ -11,6 +11,8 @@ use crate::networking::packethandler::AnyPacket;
 pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELAY_VERSION_BYTES: u32 = packed_version!();
 
+pub const DEFAULT_MAX_BYTES_PER_SECOND: usize = 1_000_000;
+
 
 static NOISE_PARAMS: OnceLock<NoiseParams> = OnceLock::new();
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();

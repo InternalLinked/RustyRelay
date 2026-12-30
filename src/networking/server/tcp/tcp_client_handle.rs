@@ -7,7 +7,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use slab::Slab;
 use snow::{Builder, error};
 use tokio::io::AsyncWriteExt;
-use tokio::time::interval;
+use tokio::time::{Interval, interval};
 use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
 
 use crate::networking::client::tcp::TCPClientHandle;
@@ -127,10 +127,21 @@ impl TCPClientInstanceCore {
 
 }
 
+/* Everything the task of a connection needs. Packets only get to see the core, not the socket or the
+encryption */
 struct TCPClientContext {
+    core: TCPClientInstanceCore,
     receiver: UnboundedReceiver<ClientContextInstruction>,
+    read_half: FramedReader<OwnedReadHalf>,
+    write_half: FramedWriter<OwnedWriteHalf>,
+    encryption_handler: EncryptionHandler,
+    read_buffer: BytesMut,
+    rate_limiter: RateCache,
+    ticker: Interval,
+    /* Start of the current window in ms (see now_ms) and the bytes received in it */
+    window_start: u64,
+    bytes_in_window: usize,
     lobbies: Arc<LobbyDirectory>,
-    stats: Arc<ClientStats>,
     _ip_slot: Arc<()>,
 }
 
@@ -158,155 +169,115 @@ impl TCPClientContext {
         let (sender, receiver) = mpsc::unbounded_channel::<ClientContextInstruction>();
 
         let stats = Arc::new(ClientStats::default());
-        let clone_stats = stats.clone();
-
         let client_handle = TCPClientInstanceHandle { sender, stats: stats.clone(), id };
 
-        let mut context = TCPClientContext {
+        let context = TCPClientContext {
+            core: TCPClientInstanceCore::new(client_handle.clone(), stats),
             receiver,
+            read_half,
+            write_half,
+            encryption_handler,
+            read_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH),
+            rate_limiter: RateCache::new(),
+            ticker: interval(Duration::from_secs(5)),
+            window_start: now_ms(),
+            bytes_in_window: 0,
             lobbies,
-            stats,
-            _ip_slot
+            _ip_slot,
         };
 
-        let client_handle_clone  = client_handle.clone();
-
-        tokio::spawn(async move {
-            context.run(client_handle_clone, read_half, write_half, encryption_handler, clone_stats).await;
-        });
+        tokio::spawn(context.run());
         Some(client_handle)
     }
 
-    pub async fn run(&mut self, client_handle: TCPClientInstanceHandle, mut read_half: FramedReader<OwnedReadHalf>, mut write_half: FramedWriter<OwnedWriteHalf>, mut encryption_handler: EncryptionHandler, stats: Arc<ClientStats>) {
-        /* Really ugly code here but rusts burrowchecker forces me to do this */
-        
-        let mut read_buffer = BytesMut::with_capacity(MAX_TCP_LENGTH);
-        let mut core = TCPClientInstanceCore::new(client_handle, stats);
-
-        let mut ticker = interval(Duration::from_secs(5));
-
-        let mut rate_limiter = RateCache::new();
-
+    async fn run(mut self) {
         loop {
-             tokio::select! {
+            let result = tokio::select! {
+                _ = self.ticker.tick() => self.handle_tick(),
+                frame = self.read_half.read_frame() => self.handle_frame(frame).await,
+                instruction = self.receiver.recv() => self.handle_instruction(instruction).await,
+            };
 
-                _ = ticker.tick() => {
-                    
-                    let now = now_ms();
-                    
-                    core.last_ping_timestamp = now;
-
-                    core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
-
-                }
-
-
-                callback = read_half.read_frame() => {
-
-                    /* Any frame error ends the loop, which drops both socket halves and closes the
-                    connection. An oversized frame is a protocol violation, so it gets logged explicitly */
-                    let buffer = match callback {
-                        Ok(buffer) => buffer,
-                        Err(FrameError::FrameTooLarge(len)) => {
-                            println!("[Server] Id: {} sent oversized frame ({len} bytes), closing connection", core.client_handle.get_id());
-                            break;
-                        }
-                        Err(_) => break,
-                    };
-
-                    let Ok(len) = encryption_handler.decrypt(&buffer, &mut read_buffer) else {
-                        println!("[Server] Decryption error");
-                        break;
-                    };
-
-                    match TCPServerPacketHandler::handle_packet(&mut read_buffer.split_to(len), &mut rate_limiter, &mut core, &self.lobbies).await {
-                        ServerCallback::Kill => {
-                            println!("[Server] Handler instructed to kill.");
-                            break;
-                        },
-                        _ => ()
-                    }
-
-                }
-
-                instruction = self.receiver.recv() => {
-                    let Some(instruction) = instruction else {
-                        break;
-                    };
-                    
-                    match instruction {
-                        ClientContextInstruction::Packet {mut anypacket} => {
-                            
-                            let encoded = anypacket.encode(&mut core.write_buffer).unwrap();
-                            //write_buffer.resize(MAX_TCP_LENGTH, 0);
-                            let Ok(len) = encryption_handler.encrypt(&encoded, &mut core.write_buffer) else {
-                                println!("[Client] Encryption error.");
-                                break;
-                            };
-
-                            let Ok(()) = write_half.write_frame(&mut core.write_buffer.split_to(len).freeze()).await else {
-                                println!("[Client] Write error");
-                                break;
-                            };
-                            
-
-                        },
-
-                        ClientContextInstruction::RawPacket {raw_packet} => {
-
-                            let Ok(len) = encryption_handler.encrypt(&raw_packet, &mut core.write_buffer) else {
-                                println!("[Client] Encryption error.");
-                                break;
-                            };
-
-                            let Ok(()) = write_half.write_frame(&mut core.write_buffer.split_to(len)).await else {
-                                println!("[Client] Write error");
-                                break;
-                            };
-                        }, 
-                        
-
-                        ClientContextInstruction::Awaitable {mut anypacket, sender} => {
-                            let key = core.awaitable_cache.insert(sender);
-
-                            let encoded = anypacket.encode_awaitable_client(&mut core.write_buffer, key as u64).unwrap();
-                            //write_buffer.resize(MAX_TCP_LENGTH, 0);
-                            let Ok(len) = encryption_handler.encrypt(&encoded, &mut core.write_buffer) else {
-                                println!("[Client] Encryption error.");
-                                break;
-                            };
-
-                            let Ok(()) = write_half.write_frame(&mut core.write_buffer.split_to(len).freeze()).await else {
-                                println!("[Client] Write error");
-                                break;
-                            };
-
-                        }
-
-                        ClientContextInstruction::ResetLobbyState => {
-                            core.lobby_state = ServerLobbyState::Alone;
-
-                            let packet = LobbyClientKick::new();
-                            core.get_client_handle().send(AnyPacket::LobbyClientKickPacket(packet));
-                            
-                        }
-
-                        ClientContextInstruction::Close => {
-                            break;
-                        }
-                    }
-                }
-
+            if let ServerCallback::Kill = result {
+                break;
             }
-
         }
 
+        self.cleanup();
+    }
 
-        /* Cleaing up referenced lobby to the client */
+    fn handle_tick(&mut self) -> ServerCallback {
+        self.core.last_ping_timestamp = now_ms();
+        self.core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
+        ServerCallback::Pass
+    }
 
-        let client_id = core.get_client_handle().get_id();
+    /* Returning Kill ends the loop, which drops both socket halves and closes the connection */
+    async fn handle_frame(&mut self, frame: Result<Bytes, FrameError>) -> ServerCallback {
+        let buffer = match frame {
+            Ok(buffer) => buffer,
+            /* An oversized frame is a protocol violation, so it gets logged explicitly */
+            Err(FrameError::FrameTooLarge(len)) => {
+                println!("[Server] Id: {} sent oversized frame ({len} bytes), closing connection", self.core.client_handle.get_id());
+                return ServerCallback::Kill;
+            }
+            Err(_) => return ServerCallback::Kill,
+        };
 
-        match &core.lobby_state {
+        let Ok(len) = self.encryption_handler.decrypt(&buffer, &mut self.read_buffer) else {
+            println!("[Server] Decryption error");
+            return ServerCallback::Kill;
+        };
+
+        let result = TCPServerPacketHandler::handle_packet(&mut self.read_buffer.split_to(len), &mut self.rate_limiter, &mut self.core, &self.lobbies).await;
+        if let ServerCallback::Kill = result {
+            println!("[Server] Handler instructed to kill.");
+        }
+
+        result
+    }
+
+    async fn handle_instruction(&mut self, instruction: Option<ClientContextInstruction>) -> ServerCallback {
+        match instruction {
+            Some(ClientContextInstruction::Packet { mut anypacket }) => {
+                let encoded = anypacket.encode(&mut self.core.write_buffer).unwrap();
+                self.write(encoded).await
+            }
+            Some(ClientContextInstruction::RawPacket { raw_packet }) => self.write(raw_packet).await,
+            Some(ClientContextInstruction::Awaitable { mut anypacket, sender }) => {
+                let key = self.core.awaitable_cache.insert(sender);
+                let encoded = anypacket.encode_awaitable_client(&mut self.core.write_buffer, key as u64).unwrap();
+                self.write(encoded).await
+            }
+            Some(ClientContextInstruction::ResetLobbyState) => {
+                self.core.lobby_state = ServerLobbyState::Alone;
+                self.core.client_handle.send(AnyPacket::LobbyClientKickPacket(LobbyClientKick::new()));
+                ServerCallback::Pass
+            }
+            Some(ClientContextInstruction::Close) | None => ServerCallback::Kill,
+        }
+    }
+
+    /* Encrypts an encoded packet and writes it to the socket */
+    async fn write(&mut self, packet: Bytes) -> ServerCallback {
+        let Ok(len) = self.encryption_handler.encrypt(&packet, &mut self.core.write_buffer) else {
+            println!("[Server] Encryption error.");
+            return ServerCallback::Kill;
+        };
+
+        let Ok(()) = self.write_half.write_frame(&mut self.core.write_buffer.split_to(len)).await else {
+            println!("[Server] Write error");
+            return ServerCallback::Kill;
+        };
+
+        ServerCallback::Pass
+    }
+
+    /* Removes the client from its lobby once the connection is over */
+    fn cleanup(&mut self) {
+        let client_id = self.core.get_client_handle().get_id();
+
+        match &self.core.lobby_state {
             
             ServerLobbyState::Alone => (),
             ServerLobbyState::Host { lobby } => {
@@ -317,13 +288,13 @@ impl TCPClientContext {
                 lobby knows about it and the seat may belong to someone else */
                 if lobby.remove_member(*seat_id, client_id).is_ok() {
                     let mut left_event = LobbyLeftEvent::new(*seat_id);
-                    let left_event = left_event.encode(&mut core.write_buffer).unwrap();
+                    let left_event = left_event.encode(&mut self.core.write_buffer).unwrap();
                     lobby.send_host(left_event);
                 }
             },
         }
 
-        println!("[Server] Id: {} closed", core.client_handle.get_id());
+        println!("[Server] Id: {} closed", self.core.client_handle.get_id());
         
     }
 }

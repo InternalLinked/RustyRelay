@@ -1,12 +1,12 @@
 
 pub mod tcp_client_handle;
 
-use std::{collections::HashMap, net::{IpAddr, Ipv6Addr, SocketAddr}, time::Duration};
+use std::{collections::HashMap, net::{IpAddr, Ipv6Addr, SocketAddr}, sync::Arc, time::Duration};
 
 use dashmap::DashMap;
 use tokio::{net::{TcpListener, TcpStream}, runtime::Runtime, time::interval};
 
-use crate::{networking::{encryption_layer::{HelloStatus, send_hello}, frame_reader::FramedWriter, ratecache::{RateIpNode, RateNode}, server::{lobby_handler::{LobbyManager, LobbyManagerHandle}, tcp::tcp_client_handle::TCPClientInstanceHandle}}, util::{now_ms, server_runtime}};
+use crate::{networking::{encryption_layer::{HelloStatus, send_hello}, frame_reader::FramedWriter, ratecache::{RateIpNode, RateNode}, server::{lobby_handler::LobbyDirectory, tcp::tcp_client_handle::TCPClientInstanceHandle}}, util::{now_ms, server_runtime}};
 
 /* Config for the server on how handle connections */
 pub struct TCPIpConfig {
@@ -27,7 +27,7 @@ pub const DEFAULT_TCP_IP_SETTINGS: TCPIpConfig = TCPIpConfig {threshold: Duratio
 
 pub struct TCPServerCore {
     listener: TcpListener,
-    lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>,
+    lobbies: Arc<LobbyDirectory>,
     ip_config: TCPIpConfig,
     rate_limit_cache: HashMap<IpAddr, RateIpNode>,
     next_id: u64,
@@ -53,7 +53,7 @@ impl TCPServerCore {
         server_runtime().spawn(async move {
 
             let listener = TcpListener::bind(address).await.unwrap();
-            let mut core = TCPServerCore { listener, lobby_manager: LobbyManagerHandle::new(96, 255, 2), ip_config: DEFAULT_TCP_IP_SETTINGS, next_id: 0, rate_limit_cache: HashMap::new() };
+            let mut core = TCPServerCore { listener, lobbies: Arc::new(LobbyDirectory::new(255, 2)), ip_config: DEFAULT_TCP_IP_SETTINGS, next_id: 0, rate_limit_cache: HashMap::new() };
             core.handle().await.unwrap();
 
 
@@ -124,9 +124,9 @@ impl TCPServerCore {
         /* The handshake runs on its own task, so a slow or silent peer can't stall the accept loop
         and a failed handshake only drops that one connection */
         let id = self.next_id;
-        let lobby_manager = self.lobby_manager.clone();
+        let lobbies = self.lobbies.clone();
         tokio::spawn(async move {
-            TCPClientInstanceHandle::new(stream, id, lobby_manager, ip_slot).await;
+            TCPClientInstanceHandle::new(stream, id, lobbies, ip_slot).await;
         });
         self.next_id += 1;
         Ok(())

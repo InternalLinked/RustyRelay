@@ -17,7 +17,7 @@ use crate::networking::packethandler::TCPClientPacketHandler;
 use crate::networking::packethandler::packets::ping::Ping;
 use crate::networking::server::lobby_handler::LobbyState;
 use crate::util::{ClientCallback, ClientContextInstruction, RELAY_VERSION_BYTES, client_runtime, noise_params, now_ms};
-use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}, server::{StreamHandle, lobby_handler::LobbyManagerHandle}}, util::{EncryptionState}};
+use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}}, util::{EncryptionState}};
 
 
 pub struct TCPClientCore {
@@ -51,21 +51,21 @@ pub struct TCPClientHandle {
     latency_to_host: Arc<AtomicU64>
 }
 
-impl StreamHandle for TCPClientHandle {
+impl TCPClientHandle {
 
-    async fn send(&self, anypacket: AnyPacket) {
+    pub async fn send(&self, anypacket: AnyPacket) {
         if self.sender.send(ClientContextInstruction::Packet {anypacket}).await.is_err() {
             todo!("Handle closed client");
         }
     }
 
-    async fn send_raw(&self, packet: Bytes) {
+    pub async fn send_raw(&self, packet: Bytes) {
         if self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).await.is_err() {
             todo!("Handle closed client");
         }
     }
 
-    async fn send_awaitable(&self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
+    pub async fn send_awaitable(&self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
 
@@ -75,17 +75,10 @@ impl StreamHandle for TCPClientHandle {
         r.await.map_err(|e| io::Error::new(io::ErrorKind::Other, e))
     }
 
-    async fn close(&self) {
+    pub async fn close(&self) {
         if self.sender.send(ClientContextInstruction::Close).await.is_err() {
             todo!("Handle closed client");
         }
-    }
-
-    /* The client handle never sits in a server side lobby, so there is nothing to reset */
-    async fn reset_lobby_state(&self) {}
-
-    fn get_id(&self) -> u64 {
-        0
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{networking::{client::tcp::{TCPClientCore, TCPClientHandle}, packethandler::{AnyPacket::{LobbyCloseSuccessPacket, LobbyKickSuccessPacket}, packet::Packet, packets::{error_packet::SendableError, lobby::{close::LobbyCloseSuccess, leave::LobbyLeftEvent}}}, server::{StreamHandle, lobby_handler::{HOST_SEAT, LobbyManagerHandle, LobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
+use crate::{networking::{client::tcp::{TCPClientCore, TCPClientHandle}, packethandler::{AnyPacket::{LobbyCloseSuccessPacket, LobbyKickSuccessPacket}, packet::Packet, packets::{error_packet::SendableError, lobby::{close::LobbyCloseSuccess, leave::LobbyLeftEvent}}}, server::{StreamHandle, lobby_handler::{HOST_SEAT, LobbyDirectory, LobbyState, ServerLobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
 use crate::networking::packethandler::packet::Awaitable;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crate::networking::packethandler::DynamicPacket;
@@ -12,20 +12,21 @@ pub struct LobbyKick {
 }
 
 impl LobbyKick {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
-        if let LobbyState::Host { lobby_id, code: _ } = client_core.lobby_state {
+        if let ServerLobbyState::Host { lobby } = &client_core.lobby_state {
+            let lobby = lobby.clone();
             let requester_id = client_core.get_client_handle().get_id();
 
             /* The host always sits on HOST_SEAT. If it kicks itself the lobby gets closed instead,
             otherwise the lobby would be left without a host */
             if self.read_seat_id() == HOST_SEAT {
-                if let Err(e) = lobby_manager.close(lobby_id, requester_id).await {
-                    client_core.send_client_error(self, e).await;
+                if let Err(e) = lobbies.close(&lobby, requester_id) {
+                    client_core.send_client_error(self, e);
                     return ServerCallback::Pass;
                 }
 
-                client_core.lobby_state = LobbyState::Alone;
+                client_core.lobby_state = ServerLobbyState::Alone;
 
                 let mut packet = LobbyCloseSuccess::new();
                 if self.is_awaitable_client() {
@@ -33,19 +34,17 @@ impl LobbyKick {
                     packet.set_nonce(self.get_nonce());
                 }
 
-                client_core.get_client_handle().send(LobbyCloseSuccessPacket(packet)).await;
+                client_core.get_client_handle().send(LobbyCloseSuccessPacket(packet));
                 return ServerCallback::Pass;
             }
 
-            match lobby_manager.kick(lobby_id, requester_id, self.read_seat_id()).await {
-                Ok(lobby_client) => {
-                    lobby_client.reset_lobby_state().await;
-
+            match lobby.kick(requester_id, self.read_seat_id()) {
+                Ok(()) => {
                     /* Notify the lobby that the client left. Has to happen before the awaitable check,
                     otherwise the lobby never hears about non-awaitable kicks */
                     let mut left_event = LobbyLeftEvent::new(self.read_seat_id());
                     let left_event = left_event.encode(&mut client_core.write_buffer).unwrap();
-                    lobby_manager.relay_broadcast(lobby_id, left_event).await;
+                    lobby.relay_broadcast(left_event);
 
                     if !self.is_awaitable_client() {
                         return ServerCallback::Pass;
@@ -56,17 +55,17 @@ impl LobbyKick {
                     response.set_awaitable_client();
 
 
-                    client_core.get_client_handle().send(LobbyKickSuccessPacket(response)).await;
+                    client_core.get_client_handle().send(LobbyKickSuccessPacket(response));
 
                 },
                 Err(e) => {
 
-                    client_core.send_client_error(self, e).await;
+                    client_core.send_client_error(self, e);
 
                 }
             }
         }else{
-            client_core.send_client_error(self, SendableError::NotAuthorized).await;
+            client_core.send_client_error(self, SendableError::NotAuthorized);
         }
 
         ServerCallback::Pass
@@ -86,7 +85,7 @@ pub struct LobbyClientKick {
 }
 
 impl LobbyClientKick {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
 
         ServerCallback::Pass
@@ -107,7 +106,7 @@ pub struct LobbyKickSuccess {
 }
 
 impl LobbyKickSuccess {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
 
         ServerCallback::Pass

@@ -22,13 +22,8 @@ fn main() {
 
     
 
-    //TCPServerCore::run("127.0.0.1:25565".parse().unwrap());
+    TCPServerCore::run("127.0.0.1:25565".parse().unwrap());
 
-
-
-    for x in 0..1 {
-        let client = RelayClient::connect("127.0.0.1:25565").unwrap();
-    }
 
     
 
@@ -36,7 +31,7 @@ fn main() {
     /*let (sender, receiver) = mpsc::channel::<networking::server::udp::UDPCoreInstruction>(96);
 
 
-    let listener = StdUdpSocket::bind("127.0.0.1:25565").unwrap();
+    let listener = StdUdpSocket::bind("127.0.0.1:25565").unwrap(); -
 
     UDPServerCore::create(listener, receiver).unwrap();
     */

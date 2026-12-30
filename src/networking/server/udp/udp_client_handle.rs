@@ -3,7 +3,7 @@ use std::{sync::{Arc, atomic::AtomicU64}};
 use bytes::Bytes;
 use tokio::sync::{mpsc::Sender, oneshot};
 
-use crate::{networking::{packethandler::AnyPacket, server::{StreamHandle, lobby_handler::LobbyManagerHandle}}, util::ClientContextInstruction};
+use crate::{networking::{packethandler::AnyPacket, server::StreamHandle}, util::ClientContextInstruction};
 
 #[derive(Clone)]
 pub struct UDPClientInstanceHandle {

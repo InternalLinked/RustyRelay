@@ -17,7 +17,7 @@ use crate::networking::packethandler::packets::lobby::join::{LobbyJoin, LobbyJoi
 use crate::networking::packethandler::packets::lobby::kick::{LobbyClientKick, LobbyKick, LobbyKickSuccess};
 use crate::networking::packethandler::packets::lobby::leave::{LobbyLeave, LobbyLeaveSuccess, LobbyLeftEvent};
 use crate::networking::ratecache::RateCache;
-use crate::networking::server::lobby_handler::LobbyManagerHandle;
+use crate::networking::server::lobby_handler::LobbyDirectory;
 use crate::networking::server::tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle};
 use crate::util::{ClientCallback, EncryptionState, ServerCallback};
 use bytes::{Bytes, BytesMut};
@@ -64,7 +64,7 @@ macro_rules! register_packets {
                     }
                 }
 
-                pub async fn on_trigger_server_tcp(&mut self, client_core: &mut TCPClientInstanceCore, rate_limiter: &mut RateCache, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+                pub async fn on_trigger_server_tcp(&mut self, client_core: &mut TCPClientInstanceCore, rate_limiter: &mut RateCache, lobbies: &LobbyDirectory) -> ServerCallback {
                     let owned = std::mem::replace(self, AnyPacket::None);
                    
                     match owned {
@@ -82,12 +82,12 @@ macro_rules! register_packets {
 
                             if reply_waiter.is_none() {
                                 let Some(node) = rate_limiter.get_node(p.get_id() as usize) else {
-                                    client_core.send_client_error(&p, RessourceRateLimited).await;
+                                    client_core.send_client_error(&p, RessourceRateLimited);
                                     return ServerCallback::Pass;
                                 };
 
                                 if !node.try_pass(Duration::from_millis([<$packet>]::CACHE_THRESHOLD as u64)) {
-                                    client_core.send_client_error(&p, RessourceRateLimited).await;
+                                    client_core.send_client_error(&p, RessourceRateLimited);
                                     return ServerCallback::Pass;
                                 }
 
@@ -95,12 +95,12 @@ macro_rules! register_packets {
                                 // that goes over the limit is the first one rejected.
                                 if node.get_cache_hit() > [<$packet>]::MAX_CACHE {
                                     node.set_timeout(Duration::from_millis([<$packet>]::TIMEOUT as u64));
-                                    client_core.send_client_error(&p, RessourceRateLimited).await;
+                                    client_core.send_client_error(&p, RessourceRateLimited);
                                     return ServerCallback::Pass;
                                 }
                             }
 
-                            let result = p.on_trigger_server_tcp(client_core, lobby_manager).await;
+                            let result = p.on_trigger_server_tcp(client_core, lobbies).await;
                             if let Some(oneshot) = reply_waiter {
                                 let _ = oneshot.send(AnyPacket::[<$packet Packet>](p));
                             }
@@ -260,7 +260,7 @@ pub async fn handle_packet(bytes: &mut BytesMut, client_core: &mut TCPClientCore
 pub struct TCPServerPacketHandler;
 
 impl TCPServerPacketHandler {
-    pub async fn handle_packet(bytes: &mut BytesMut, rate_limiter: &mut RateCache, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn handle_packet(bytes: &mut BytesMut, rate_limiter: &mut RateCache, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
 
         loop {
 
@@ -269,7 +269,7 @@ impl TCPServerPacketHandler {
                 AnyPacket::None => return ServerCallback::Pass,
                 mut other => {
 
-                    match other.on_trigger_server_tcp(client_core, rate_limiter, lobby_manager).await {
+                    match other.on_trigger_server_tcp(client_core, rate_limiter, lobbies).await {
                         ServerCallback::Pass => (),
                         other => return other,
                     }

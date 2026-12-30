@@ -104,7 +104,7 @@ fn main() {
 The default limits are set in `src/networking/server/tcp/mod.rs`:
 
 ```rust
-LobbyManagerHandle::new(96 /* channel buffer */, 255 /* max lobbies */, 2 /* max members per lobby, host not counted */)
+LobbyDirectory::new(255 /* max lobbies */, 2 /* max members per lobby, host not counted */)
 ```
 
 Change these values to fit your game.

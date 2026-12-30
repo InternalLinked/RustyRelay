@@ -8,7 +8,7 @@ use slab::Slab;
 use snow::{Builder, error};
 use tokio::io::AsyncWriteExt;
 use tokio::time::interval;
-use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, Receiver, Sender}, oneshot}};
+use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
 
 use crate::networking::client::tcp::TCPClientHandle;
 use crate::networking::encryption_layer::{ClientEncryptionLayer, EncryptionHandler, ServerEncryptionLayer};
@@ -18,25 +18,25 @@ use crate::networking::packethandler::packets::lobby::kick::LobbyClientKick;
 use crate::networking::packethandler::packets::lobby::leave::LobbyLeftEvent;
 use crate::networking::packethandler::packets::ping::{Ping, Pong};
 use crate::networking::ratecache::RateCache;
-use crate::networking::server::lobby_handler::LobbyState;
+use crate::networking::server::lobby_handler::ServerLobbyState;
 use crate::util::{ClientContextInstruction, mono_epoch, now_ms};
 use crate::util::EncryptionState::{Handshake, Unsecure};
-use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}, server::{StreamHandle, lobby_handler::LobbyManagerHandle}}, util::ServerCallback};
+use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}, server::{StreamHandle, lobby_handler::LobbyDirectory}}, util::ServerCallback};
 
 /* How long a freshly accepted peer gets to complete the Noise handshake */
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct TCPClientInstanceHandle {
-    sender: Sender<ClientContextInstruction>,
+    sender: UnboundedSender<ClientContextInstruction>,
     id: u64,
     latency: Arc<AtomicU64>
 }
 
 impl TCPClientInstanceHandle {
     /* Returns None if the encryption handshake fails or the peer does not complete it in time */
-    pub async fn new(stream: TcpStream, id: u64, lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>, _ip_slot: Arc<()>) -> Option<Self> {
-        TCPClientContext::instantiate(stream, id, lobby_manager, _ip_slot).await
+    pub async fn new(stream: TcpStream, id: u64, lobbies: Arc<LobbyDirectory>, _ip_slot: Arc<()>) -> Option<Self> {
+        TCPClientContext::instantiate(stream, id, lobbies, _ip_slot).await
     }
 
     pub fn get_latency(&self) -> u64 {
@@ -46,30 +46,30 @@ impl TCPClientInstanceHandle {
 
 impl StreamHandle for TCPClientInstanceHandle {
 
-    async fn send(&self, anypacket: AnyPacket) {
-        let _ = self.sender.send(ClientContextInstruction::Packet {anypacket}).await;
+    fn send(&self, anypacket: AnyPacket) {
+        let _ = self.sender.send(ClientContextInstruction::Packet {anypacket});
     }
 
-    async fn send_raw(&self, packet: Bytes) {
-        let _ = self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet }).await;
+    fn send_raw(&self, packet: Bytes) {
+        let _ = self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet });
     }
 
     async fn send_awaitable(&self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
-        let _ =  self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender}).await;
+        let _ =  self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender});
 
         r.await.map_err(|e: oneshot::error::RecvError| io::Error::new(io::ErrorKind::Other, e))
     }
 
-    async fn close(&self) {
-        let _ = self.sender.send(ClientContextInstruction::Close).await;
+    fn close(&self) {
+        let _ = self.sender.send(ClientContextInstruction::Close);
     }
 
     /* Is used when a client gets kicked or the lobby it is in gets closed. The client may already be
     gone, then there is no state left to reset, so a closed channel is ignored */
-    async fn reset_lobby_state(&self) {
-        let _ = self.sender.send(ClientContextInstruction::ResetLobbyState).await;
+    fn reset_lobby_state(&self) {
+        let _ = self.sender.send(ClientContextInstruction::ResetLobbyState);
     }
 
     fn get_id(&self) -> u64 {
@@ -83,7 +83,7 @@ pub struct TCPClientInstanceCore {
     client_handle: TCPClientInstanceHandle,
     awaitable_cache: Slab<oneshot::Sender<AnyPacket>>,
     pub write_buffer: BytesMut,
-    pub lobby_state: LobbyState,
+    pub lobby_state: ServerLobbyState,
     pub latency: Arc<AtomicU64>,
     pub last_ping_timestamp: u64,
 
@@ -92,7 +92,7 @@ pub struct TCPClientInstanceCore {
 impl TCPClientInstanceCore {
     pub fn new(client_handle: TCPClientInstanceHandle, latency: Arc<AtomicU64>) -> Self {
 
-        Self {client_handle, awaitable_cache: Slab::new(), lobby_state: LobbyState::Alone, write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH), latency, last_ping_timestamp: 0}
+        Self {client_handle, awaitable_cache: Slab::new(), lobby_state: ServerLobbyState::Alone, write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH), latency, last_ping_timestamp: 0}
     }
 
     pub fn get_client_handle(&mut self) -> &mut TCPClientInstanceHandle {
@@ -105,7 +105,7 @@ impl TCPClientInstanceCore {
 
     /* Takes packet and the error to send. The function automatically checks if the client expects a response
     if so it sends the errorcode back */
-    pub async fn send_client_error(&mut self, packet: &impl Packet, error: SendableError) {
+    pub fn send_client_error(&mut self, packet: &impl Packet, error: SendableError) {
         if !packet.is_awaitable_client() {
             return
         }
@@ -113,21 +113,21 @@ impl TCPClientInstanceCore {
         let mut error_packet = RelayError::new(error as u8);
         error_packet.set_awaitable_client();
         error_packet.set_nonce(packet.get_nonce());
-        let _ = &self.get_client_handle().send(AnyPacket::RelayErrorPacket(error_packet)).await;
+        self.get_client_handle().send(AnyPacket::RelayErrorPacket(error_packet));
     }
 
 }
 
 struct TCPClientContext {
-    receiver: Receiver<ClientContextInstruction>,
-    lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>,
+    receiver: UnboundedReceiver<ClientContextInstruction>,
+    lobbies: Arc<LobbyDirectory>,
     latency: Arc<AtomicU64>,
     _ip_slot: Arc<()>
 }
 
 
 impl TCPClientContext {
-    pub async fn instantiate(stream: TcpStream, id: u64, lobby_manager: LobbyManagerHandle<TCPClientInstanceHandle>, _ip_slot: Arc<()>) -> Option<TCPClientInstanceHandle> {
+    pub async fn instantiate(stream: TcpStream, id: u64, lobbies: Arc<LobbyDirectory>, _ip_slot: Arc<()>) -> Option<TCPClientInstanceHandle> {
         /* Handshake first, so nothing gets allocated for peers that never finish it. The timeout stops
         a peer that connects and stays silent from holding the socket (and this task) forever */
         let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, ServerEncryptionLayer::new(stream)).await;
@@ -144,7 +144,9 @@ impl TCPClientContext {
             }
         };
 
-        let (sender, receiver) = mpsc::channel::<ClientContextInstruction>(32);
+        /* shortcut: nothing limits the queue, a client that reads too slowly can fill up the memory.
+        Track the outstanding bytes per client and disconnect it above a limit */
+        let (sender, receiver) = mpsc::unbounded_channel::<ClientContextInstruction>();
 
         let latency = Arc::new(AtomicU64::new(0));
         let clone_lat = latency.clone();
@@ -153,7 +155,7 @@ impl TCPClientContext {
 
         let mut context = TCPClientContext {
             receiver,
-            lobby_manager,
+            lobbies,
             latency,
             _ip_slot
         };
@@ -185,7 +187,7 @@ impl TCPClientContext {
                     
                     core.last_ping_timestamp = now;
 
-                    core.client_handle.send(AnyPacket::PingPacket(Ping::new())).await;
+                    core.client_handle.send(AnyPacket::PingPacket(Ping::new()));
 
                 }
 
@@ -208,7 +210,7 @@ impl TCPClientContext {
                         break;
                     };
 
-                    match TCPServerPacketHandler::handle_packet(&mut read_buffer.split_to(len), &mut rate_limiter, &mut core, &mut self.lobby_manager).await {
+                    match TCPServerPacketHandler::handle_packet(&mut read_buffer.split_to(len), &mut rate_limiter, &mut core, &self.lobbies).await {
                         ServerCallback::Kill => {
                             println!("[Server] Handler instructed to kill.");
                             break;
@@ -273,10 +275,10 @@ impl TCPClientContext {
                         }
 
                         ClientContextInstruction::ResetLobbyState => {
-                            core.lobby_state = LobbyState::Alone;
+                            core.lobby_state = ServerLobbyState::Alone;
 
                             let packet = LobbyClientKick::new();
-                            core.get_client_handle().send(AnyPacket::LobbyClientKickPacket(packet)).await;
+                            core.get_client_handle().send(AnyPacket::LobbyClientKickPacket(packet));
                             
                         }
 
@@ -293,20 +295,22 @@ impl TCPClientContext {
 
         /* Cleaing up referenced lobby to the client */
 
-        match core.lobby_state {
-            
-            LobbyState::Alone => (),
-            LobbyState::Host { lobby_id, code: _ } => {
-                let _ = self.lobby_manager.close(lobby_id, core.get_client_handle().get_id()).await;
-            },
-            LobbyState::Member { lobby_id, seat_id } => {
-                let _ = self.lobby_manager.leave(lobby_id, seat_id).await;
-                
-                /* Notify lobby that client left */
-                let mut left_event = LobbyLeftEvent::new(seat_id);
-                let left_event = left_event.encode(&mut core.write_buffer).unwrap();
-                self.lobby_manager.send_host(lobby_id, left_event).await;
+        let client_id = core.get_client_handle().get_id();
 
+        match &core.lobby_state {
+            
+            ServerLobbyState::Alone => (),
+            ServerLobbyState::Host { lobby } => {
+                let _ = self.lobbies.close(lobby, client_id);
+            },
+            ServerLobbyState::Member { lobby, seat_id } => {
+                /* Notify the host that the client left. An error means it already got kicked, then the
+                lobby knows about it and the seat may belong to someone else */
+                if lobby.remove_member(*seat_id, client_id).is_ok() {
+                    let mut left_event = LobbyLeftEvent::new(*seat_id);
+                    let left_event = left_event.encode(&mut core.write_buffer).unwrap();
+                    lobby.send_host(left_event);
+                }
             },
         }
 

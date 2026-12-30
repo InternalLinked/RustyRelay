@@ -1,4 +1,4 @@
-use crate::{networking::{client::tcp::{TCPClientCore, TCPClientHandle}, packethandler::{AnyPacket::{LobbyCreateSuccessPacket, RelayErrorPacket}, packet::Packet, packets::error_packet::{RelayError, SendableError::{self, AlreadyHostOrMember}}}, server::{StreamHandle, lobby_handler::{LobbyManagerHandle, LobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
+use crate::{networking::{client::tcp::{TCPClientCore, TCPClientHandle}, packethandler::{AnyPacket::{LobbyCreateSuccessPacket, RelayErrorPacket}, packet::Packet, packets::error_packet::{RelayError, SendableError::{self, AlreadyHostOrMember}}}, server::{StreamHandle, lobby_handler::{LobbyDirectory, LobbyState, ServerLobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
 use crate::networking::packethandler::packet::Awaitable;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::broadcast::error::SendError;
@@ -10,35 +10,35 @@ pub struct LobbyCreate {
 }
 
 impl LobbyCreate {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         /* Handeling create lobby */
         /*Check if the client is already a host or a member of a lobby */
-        if client_core.lobby_state != LobbyState::Alone {
+        if !matches!(client_core.lobby_state, ServerLobbyState::Alone) {
 
-            client_core.send_client_error(self, SendableError::AlreadyHostOrMember).await;
+            client_core.send_client_error(self, SendableError::AlreadyHostOrMember);
 
             return ServerCallback::Pass;
         }
 
         /* If the client is alone we can create a lobby */
-        match lobby_manager.create(client_core.get_client_handle().clone()).await {
-            Ok((lobby_id, code)) => {
-                client_core.lobby_state = LobbyState::Host { lobby_id, code };
+        match lobbies.create(client_core.get_client_handle().clone()) {
+            Ok(lobby) => {
+                let mut packet = LobbyCreateSuccess::new(lobby.get_id(), lobby.get_code());
+                client_core.lobby_state = ServerLobbyState::Host { lobby };
 
-                let mut packet = LobbyCreateSuccess::new(lobby_id, code);
                 if self.is_awaitable_client() {
                     packet.set_awaitable_client();
                     packet.set_nonce(self.get_nonce());
                 }
 
 
-                client_core.get_client_handle().send(LobbyCreateSuccessPacket(packet)).await;
+                client_core.get_client_handle().send(LobbyCreateSuccessPacket(packet));
 
 
 
             },
             Err(e) => {
-                client_core.send_client_error(self, e).await;
+                client_core.send_client_error(self, e);
             }
         }
 
@@ -61,7 +61,7 @@ pub struct LobbyCreateSuccess {
 }
 
 impl LobbyCreateSuccess {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
 
         ServerCallback::Pass
     }

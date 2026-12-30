@@ -1,6 +1,6 @@
 use std::io::Error;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut, buf};
@@ -8,7 +8,7 @@ use slab::Slab;
 use snow::{Builder, error};
 use tokio::io::AsyncWriteExt;
 use tokio::time::{Instant, Interval, interval};
-use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
+use tokio::{io::{self, AsyncReadExt}, net::{TcpStream, tcp::{OwnedReadHalf, OwnedWriteHalf, ReadHalf, WriteHalf}}, select, sync::{Notify, mpsc::{self, UnboundedReceiver, UnboundedSender}, oneshot}};
 
 use crate::networking::client::tcp::TCPClientHandle;
 use crate::networking::encryption_layer::{ClientEncryptionLayer, EncryptionHandler, ServerEncryptionLayer};
@@ -19,12 +19,15 @@ use crate::networking::packethandler::packets::lobby::leave::LobbyLeftEvent;
 use crate::networking::packethandler::packets::ping::{Ping, Pong};
 use crate::networking::ratecache::RateCache;
 use crate::networking::server::lobby_handler::ServerLobbyState;
-use crate::util::{ClientContextInstruction, DEFAULT_MAX_BYTES_PER_SECOND, mono_epoch, now_ms};
+use crate::util::{ClientContextInstruction, DEFAULT_MAX_BYTES_PER_SECOND, DEFAULT_MAX_QUEUED_BYTES, mono_epoch, now_ms};
 use crate::util::EncryptionState::{Handshake, Unsecure};
 use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}, server::{StreamHandle, lobby_handler::LobbyDirectory}}, util::ServerCallback};
 
 /* How long a freshly accepted peer gets to complete the Noise handshake */
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/* How long writing one frame may take. It only takes long if the client stopped reading */
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct ClientStats {
@@ -39,7 +42,10 @@ pub struct ClientStats {
 pub struct TCPClientInstanceHandle {
     sender: UnboundedSender<ClientContextInstruction>,
     id: u64,
-    stats: Arc<ClientStats>
+    stats: Arc<ClientStats>,
+    /* Tells the connection to close when its queue is full. Can't go through the queue itself, as the
+    connection may be stuck writing to a client that does not read */
+    queue_full: Arc<Notify>
 }
 
 impl TCPClientInstanceHandle {
@@ -51,34 +57,46 @@ impl TCPClientInstanceHandle {
     pub fn get_latency(&self) -> u64 {
         self.stats.latency.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    fn queue(&self, instruction: ClientContextInstruction) {
+        let size = instruction.queued_size();
+
+        if self.stats.queued_bytes.fetch_add(size, Ordering::Relaxed) + size > DEFAULT_MAX_QUEUED_BYTES {
+            self.queue_full.notify_one();
+            return;
+        }
+
+        /* Fails if the client is already gone, then there is nobody left to send to */
+        let _ = self.sender.send(instruction);
+    }
 }
 
 impl StreamHandle for TCPClientInstanceHandle {
 
     fn send(&self, anypacket: AnyPacket) {
-        let _ = self.sender.send(ClientContextInstruction::Packet {anypacket});
+        self.queue(ClientContextInstruction::Packet {anypacket});
     }
 
     fn send_raw(&self, packet: Bytes) {
-        let _ = self.sender.send(ClientContextInstruction::RawPacket { raw_packet: packet });
+        self.queue(ClientContextInstruction::RawPacket { raw_packet: packet });
     }
 
     async fn send_awaitable(&self, anypacket: AnyPacket) -> io::Result<AnyPacket> {
         let (sender, r) = oneshot::channel::<AnyPacket>();
 
-        let _ =  self.sender.send(ClientContextInstruction::Awaitable{anypacket, sender});
+        self.queue(ClientContextInstruction::Awaitable{anypacket, sender});
 
         r.await.map_err(|e: oneshot::error::RecvError| io::Error::new(io::ErrorKind::Other, e))
     }
 
     fn close(&self) {
-        let _ = self.sender.send(ClientContextInstruction::Close);
+        self.queue(ClientContextInstruction::Close);
     }
 
     /* Is used when a client gets kicked or the lobby it is in gets closed. The client may already be
     gone, then there is no state left to reset, so a closed channel is ignored */
     fn reset_lobby_state(&self) {
-        let _ = self.sender.send(ClientContextInstruction::ResetLobbyState);
+        self.queue(ClientContextInstruction::ResetLobbyState);
     }
 
     fn get_id(&self) -> u64 {
@@ -164,12 +182,11 @@ impl TCPClientContext {
             }
         };
 
-        /* shortcut: nothing limits the queue, a client that reads too slowly can fill up the memory.
-        Track the outstanding bytes per client and disconnect it above a limit */
+        /* Unbounded, so sending never waits. TCPClientInstanceHandle::queue limits the bytes in it */
         let (sender, receiver) = mpsc::unbounded_channel::<ClientContextInstruction>();
 
         let stats = Arc::new(ClientStats::default());
-        let client_handle = TCPClientInstanceHandle { sender, stats: stats.clone(), id };
+        let client_handle = TCPClientInstanceHandle { sender, stats: stats.clone(), id, queue_full: Arc::new(Notify::new()) };
 
         let context = TCPClientContext {
             core: TCPClientInstanceCore::new(client_handle.clone(), stats),
@@ -191,6 +208,18 @@ impl TCPClientContext {
     }
 
     async fn run(mut self) {
+        let queue_full = self.core.client_handle.queue_full.clone();
+
+        /* Dropping the loop also cancels a write that is stuck, because the client does not read */
+        tokio::select! {
+            _ = queue_full.notified() => println!("[Server] Id: {} reads too slowly, closing connection", self.core.client_handle.get_id()),
+            _ = self.run_loop() => (),
+        }
+
+        self.cleanup();
+    }
+
+    async fn run_loop(&mut self) {
         loop {
             let result = tokio::select! {
                 _ = self.ticker.tick() => self.handle_tick(),
@@ -202,8 +231,6 @@ impl TCPClientContext {
                 break;
             }
         }
-
-        self.cleanup();
     }
 
     fn handle_tick(&mut self) -> ServerCallback {
@@ -252,6 +279,10 @@ impl TCPClientContext {
     }
 
     async fn handle_instruction(&mut self, instruction: Option<ClientContextInstruction>) -> ServerCallback {
+        if let Some(instruction) = &instruction {
+            self.core.stats.queued_bytes.fetch_sub(instruction.queued_size(), Ordering::Relaxed);
+        }
+
         match instruction {
             Some(ClientContextInstruction::Packet { mut anypacket }) => {
                 let encoded = anypacket.encode(&mut self.core.write_buffer).unwrap();
@@ -279,12 +310,18 @@ impl TCPClientContext {
             return ServerCallback::Kill;
         };
 
-        let Ok(()) = self.write_half.write_frame(&mut self.core.write_buffer.split_to(len)).await else {
-            println!("[Server] Write error");
-            return ServerCallback::Kill;
-        };
-
-        ServerCallback::Pass
+        let frame = self.core.write_buffer.split_to(len);
+        match tokio::time::timeout(WRITE_TIMEOUT, self.write_half.write_frame(&frame)).await {
+            Ok(Ok(())) => ServerCallback::Pass,
+            Ok(Err(_)) => {
+                println!("[Server] Write error");
+                ServerCallback::Kill
+            }
+            Err(_) => {
+                println!("[Server] Id: {} write timed out, closing connection", self.core.client_handle.get_id());
+                ServerCallback::Kill
+            }
+        }
     }
 
     /* Removes the client from its lobby once the connection is over */

@@ -19,20 +19,9 @@ use crate::networking::packethandler::packets::lobby::leave::LobbyLeftEvent;
 use crate::networking::packethandler::packets::ping::{Ping, Pong};
 use crate::networking::ratecache::RateCache;
 use crate::networking::server::lobby_handler::ServerLobbyState;
-use crate::util::{ClientContextInstruction, DEFAULT_MAX_BYTES_PER_SECOND, DEFAULT_MAX_QUEUED_BYTES, mono_epoch, now_ms};
+use crate::util::{ClientContextInstruction, DEFAULT_MAX_BYTES_PER_SECOND, DEFAULT_MAX_QUEUED_BYTES, HANDSHAKE_TIMEOUT, PONG_TIMEOUT, WRITE_TIMEOUT, mono_epoch, now_ms};
 use crate::util::EncryptionState::{Handshake, Unsecure};
 use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, packet::{MAX_TCP_LENGTH, Packet}}, server::{StreamHandle, lobby_handler::LobbyDirectory}}, util::ServerCallback};
-
-/* How long a freshly accepted peer gets to complete the Noise handshake */
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/* How long writing one frame may take. It only takes long if the client stopped reading */
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/* How long a client may go without answering a Ping. TCP alone does not notice a frozen client, or only
-after many minutes. Checked with every Ping (5s), so a client gets closed 15s after its last Pong. A Pong
-arrives shortly after its Ping, with exactly 15s the check would just miss it and take 20s */
-const PONG_TIMEOUT: Duration = Duration::from_secs(14);
 
 #[derive(Default)]
 pub struct ClientStats {
@@ -50,7 +39,8 @@ pub struct TCPClientInstanceHandle {
     stats: Arc<ClientStats>,
     /* Tells the connection to close when its queue is full. Can't go through the queue itself, as the
     connection may be stuck writing to a client that does not read */
-    queue_full: Arc<Notify>
+    queue_full: Arc<Notify>,
+
 }
 
 impl TCPClientInstanceHandle {
@@ -59,8 +49,9 @@ impl TCPClientInstanceHandle {
         TCPClientContext::instantiate(stream, id, lobbies, _ip_slot).await
     }
 
-    pub fn get_latency(&self) -> u64 {
-        self.stats.latency.load(std::sync::atomic::Ordering::Relaxed)
+
+    pub fn get_stats_atomic(&self) -> Arc<ClientStats> {
+        self.stats.clone()
     }
 
     fn queue(&self, instruction: ClientContextInstruction) {

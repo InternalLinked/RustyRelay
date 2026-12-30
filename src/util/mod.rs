@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::OnceLock, time::Instant};
+use std::{net::SocketAddr, sync::OnceLock, time::{Duration, Instant}};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use rand::{RngExt, TryRng, rngs::SysRng};
@@ -16,6 +16,17 @@ pub const DEFAULT_MAX_BYTES_PER_SECOND: usize = 1_000_000;
 /* The max amount of bytes that can wait in the queue of one client. A client that reads slower than the
 others send gets disconnected above it, otherwise its queue would fill up the memory */
 pub const DEFAULT_MAX_QUEUED_BYTES: usize = 1_000_000;
+
+/* How long a freshly accepted peer gets to complete the Noise handshake */
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/* How long writing one frame may take. It only takes long if the client stopped reading */
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/* How long a client may go without answering a Ping. TCP alone does not notice a frozen client, or only
+after many minutes. Checked with every Ping (5s), so a client gets closed 15s after its last Pong. A Pong
+arrives shortly after its Ping, with exactly 15s the check would just miss it and take 20s */
+pub const PONG_TIMEOUT: Duration = Duration::from_secs(14);
 
 
 static NOISE_PARAMS: OnceLock<NoiseParams> = OnceLock::new();

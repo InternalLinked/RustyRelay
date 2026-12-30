@@ -4,7 +4,9 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crate::networking::packethandler::DynamicPacket;
 use std::io::{self};
 
-#[packet_macro::packet(10, true, true, 120, 10, 2000)]
+/* 0, 0, 0 means no rate limit. Broadcasts are fire and forget, so the client would never hear about a dropped
+one. DEFAULT_MAX_BYTES_PER_SECOND still limits them, but closes the connection instead of losing packets */
+#[packet_macro::packet(10, true, true, 0, 0, 0)]
 pub struct LobbyBroadcast {
     author: u64
 }

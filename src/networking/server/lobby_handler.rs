@@ -22,7 +22,7 @@ use slab::Slab;
 
 use crate::networking::packethandler::packets::error_packet::SendableError;
 use crate::networking::server::StreamHandle;
-use crate::networking::server::tcp::tcp_client_handle::TCPClientInstanceHandle;
+use crate::networking::server::tcp::tcp_client_handle::{ClientStats, TCPClientInstanceHandle};
 use crate::util::random_code;
 
 //This was part of AI genearted but under heavy observation by me and spicific instructions to save myself some time
@@ -66,17 +66,19 @@ pub struct Lobby {
     max_members: usize,
     /// Every member keyed by seat id, including the host on [`HOST_SEAT`].
     members: Mutex<Slab<TCPClientInstanceHandle>>,
+    host_stats: Arc<ClientStats>
 }
 
 impl Lobby {
     fn new(host: TCPClientInstanceHandle, id: u64, code: u64, max_members: usize) -> Self {
         let host_id = host.get_id();
+        let host_stats = host.get_stats_atomic();
 
         /* The first insert into an empty slab always gets key 0, which is HOST_SEAT */
         let mut members = Slab::new();
         members.insert(host);
 
-        Self { id, code, host_id, max_members, members: Mutex::new(members) }
+        Self { id, code, host_id, max_members, members: Mutex::new(members), host_stats }
     }
 
     pub fn get_id(&self) -> u64 {
@@ -89,6 +91,10 @@ impl Lobby {
 
     pub fn is_host(&self, client_id: u64) -> bool {
         self.host_id == client_id
+    }
+
+    pub fn get_host_latency(&self) -> u64 {
+        self.host_stats.latency.load(Ordering::Relaxed)
     }
 
     /// Number of clients in this lobby, the host is not counted.

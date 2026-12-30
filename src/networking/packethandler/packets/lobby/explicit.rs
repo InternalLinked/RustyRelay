@@ -1,4 +1,4 @@
-use crate::{networking::{client::{RelayClientCallback, tcp::{TCPClientCore, TCPClientHandle}}, packethandler::{AnyPacket::{self}, packet::Packet, packets::error_packet::{RelayError, SendableError}}, server::{StreamHandle, lobby_handler::{LobbyManagerHandle, LobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
+use crate::{networking::{client::{RelayClientCallback, tcp::{TCPClientCore, TCPClientHandle}}, packethandler::{AnyPacket::{self}, packet::Packet, packets::error_packet::{RelayError, SendableError}}, server::{StreamHandle, lobby_handler::{LobbyDirectory, LobbyState, ServerLobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
 use crate::networking::packethandler::packet::Awaitable;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crate::networking::packethandler::DynamicPacket;
@@ -10,28 +10,28 @@ pub struct LobbyExplicit {
 }
 
 impl LobbyExplicit {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
-        match client_core.lobby_state {
-            LobbyState::Alone => {
+        match &client_core.lobby_state {
+            ServerLobbyState::Alone => {
                 if self.is_awaitable_client() {
                     let mut error = RelayError::new(SendableError::NoMember as u8);
                     error.set_awaitable_client();
                     error.set_nonce(self.get_nonce());
-                    client_core.get_client_handle().send(AnyPacket::RelayErrorPacket(error)).await;
+                    client_core.get_client_handle().send(AnyPacket::RelayErrorPacket(error));
                 }
             },
-            LobbyState::Member { lobby_id:_, seat_id: _ } => {
+            ServerLobbyState::Member { .. } => {
 
 
                 /* If the client is a member it is not authorized to send a message explicitly*/
-                client_core.send_client_error(self, SendableError::NotAuthorized).await;
+                client_core.send_client_error(self, SendableError::NotAuthorized);
 
                 return ServerCallback::Pass;
 
             }
-            LobbyState::Host { lobby_id, code: _ } => {
-                lobby_manager.send_explicit(lobby_id, self.seat_id, self.get_self().clone()).await;
+            ServerLobbyState::Host { lobby } => {
+                lobby.send_explicit(self.seat_id, self.get_self().clone());
 
                 let mut packet = LobbyExplicitSuccess::new();
                 if self.is_awaitable_client() {
@@ -39,7 +39,7 @@ impl LobbyExplicit {
                     packet.set_nonce(self.get_nonce());
                 }
 
-                client_core.get_client_handle().send(AnyPacket::LobbyExplicitSuccessPacket(packet)).await;
+                client_core.get_client_handle().send(AnyPacket::LobbyExplicitSuccessPacket(packet));
             }
         }
 
@@ -50,7 +50,7 @@ impl LobbyExplicit {
         
         match client_core.lobby_state {
             LobbyState::Member { lobby_id, seat_id } => {
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::Broadcast { author_id: 0, buffer: self.get_dynamic().clone() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::Broadcast { author_id: 0, buffer: self.get_dynamic().clone() });
             },
             _ => ()
 
@@ -67,7 +67,7 @@ pub struct LobbyExplicitSuccess {
 }
 
 impl LobbyExplicitSuccess {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
         ServerCallback::Pass
     }

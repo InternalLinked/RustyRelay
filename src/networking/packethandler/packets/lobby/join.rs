@@ -1,4 +1,4 @@
-use crate::{networking::{client::{RelayClientCallback, tcp::{TCPClientCore, TCPClientHandle}}, packethandler::{AnyPacket::{LobbyJoinSuccessPacket, RelayErrorPacket}, packet::Packet, packets::error_packet::{RelayError, SendableError}}, server::{StreamHandle, lobby_handler::{LobbyManagerHandle, LobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
+use crate::{networking::{client::{RelayClientCallback, tcp::{TCPClientCore, TCPClientHandle}}, packethandler::{AnyPacket::{LobbyJoinSuccessPacket, RelayErrorPacket}, packet::Packet, packets::error_packet::{RelayError, SendableError}}, server::{StreamHandle, lobby_handler::{LobbyDirectory, LobbyState, ServerLobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
 use crate::networking::packethandler::packet::Awaitable;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io::{self};
@@ -9,37 +9,37 @@ pub struct LobbyJoin {
 }
 
 impl LobbyJoin {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
 
-        if client_core.lobby_state != LobbyState::Alone {
+        if !matches!(client_core.lobby_state, ServerLobbyState::Alone) {
             
-            client_core.send_client_error(self, SendableError::AlreadyHostOrMember).await;
+            client_core.send_client_error(self, SendableError::AlreadyHostOrMember);
 
             return ServerCallback::Pass;
         }
 
-        match lobby_manager.join(self.read_code(), client_core.get_client_handle().clone()).await {
-            Ok((lobby_id, seat_id)) => {
+        match lobbies.join(self.read_code(), client_core.get_client_handle().clone()) {
+            Ok((lobby, seat_id)) => {
 
-                client_core.lobby_state = LobbyState::Member { lobby_id, seat_id };
-                
                 /* Notfiy the host that a client joined */
                 let mut joined_event = LobbyJoinedEvent::new(seat_id);
                 let joined_event = joined_event.encode(&mut client_core.write_buffer).unwrap();
-                lobby_manager.relay_broadcast(lobby_id, joined_event).await;
+                lobby.relay_broadcast(joined_event);
 
-                let mut packet = LobbyJoinSuccess::new(lobby_id, seat_id);
+                let mut packet = LobbyJoinSuccess::new(lobby.get_id(), seat_id);
+                client_core.lobby_state = ServerLobbyState::Member { lobby, seat_id };
+
                 if self.is_awaitable_client() {
                     packet.set_awaitable_client();
                     packet.set_nonce(self.get_nonce());
                 }
 
-                client_core.get_client_handle().send(LobbyJoinSuccessPacket(packet)).await;
+                client_core.get_client_handle().send(LobbyJoinSuccessPacket(packet));
                 
 
             },
             Err(e) => {
-                client_core.send_client_error(self, e).await;
+                client_core.send_client_error(self, e);
 
             }
         }
@@ -61,7 +61,7 @@ pub struct LobbyJoinSuccess {
 }
 
 impl LobbyJoinSuccess {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
 
         ServerCallback::Pass
     }
@@ -69,7 +69,7 @@ impl LobbyJoinSuccess {
     pub async fn on_trigger_client_tcp(&self, client_core: &mut TCPClientCore) -> ClientCallback{
 
         client_core.lobby_state = LobbyState::Member { lobby_id: self.read_lobby_id(), seat_id: self.read_seat_id() };
-        let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbySeatChanged { seat_id: self.read_seat_id()}).await;
+        let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbySeatChanged { seat_id: self.read_seat_id()});
         
         ClientCallback::Pass
     }
@@ -81,7 +81,7 @@ pub struct LobbyJoinedEvent {
 }
 
 impl LobbyJoinedEvent {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
 
         ServerCallback::Pass
     }
@@ -91,7 +91,7 @@ impl LobbyJoinedEvent {
         match client_core.lobby_state {
             LobbyState::Host { lobby_id: _, code: _ } => {
 
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() });
 
             },
             LobbyState::Member { lobby_id, seat_id }=> {
@@ -100,7 +100,7 @@ impl LobbyJoinedEvent {
                     return ClientCallback::Pass;
                 }
 
-                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() }).await;
+                let _ = client_core.relay_callback_writer.send(RelayClientCallback::LobbyJoined { author_id: self.read_seat_id() });
             },
 
             _ => ()

@@ -1,4 +1,4 @@
-use crate::{networking::{client::tcp::{TCPClientCore, TCPClientHandle}, packethandler::{AnyPacket::{LobbyCloseSuccessPacket, LobbyCreateSuccessPacket}, packet::Packet, packets::error_packet::SendableError}, server::{StreamHandle, lobby_handler::{LobbyManagerHandle, LobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
+use crate::{networking::{client::tcp::{TCPClientCore, TCPClientHandle}, packethandler::{AnyPacket::{LobbyCloseSuccessPacket, LobbyCreateSuccessPacket}, packet::Packet, packets::error_packet::SendableError}, server::{StreamHandle, lobby_handler::{LobbyDirectory, LobbyState, ServerLobbyState}, tcp::tcp_client_handle::{TCPClientInstanceCore, TCPClientInstanceHandle}}}, util::{ClientCallback, ServerCallback}};
 use crate::networking::packethandler::packet::Awaitable;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crate::networking::packethandler::DynamicPacket;
@@ -10,18 +10,19 @@ pub struct LobbyClose {
 }
 
 impl LobbyClose {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
-        match client_core.lobby_state {
+        match &client_core.lobby_state {
             
-            LobbyState::Host { lobby_id, code: _ } => {
-                if let Err(e) = lobby_manager.close(lobby_id, client_core.get_client_handle().get_id()).await {
-                    client_core.send_client_error(self, e).await;
+            ServerLobbyState::Host { lobby } => {
+                let lobby = lobby.clone();
+                if let Err(e) = lobbies.close(&lobby, client_core.get_client_handle().get_id()) {
+                    client_core.send_client_error(self, e);
                     return ServerCallback::Pass;
                 };
 
                 
-                client_core.lobby_state = LobbyState::Alone;
+                client_core.lobby_state = ServerLobbyState::Alone;
                 
                 let mut packet = LobbyCloseSuccess::new();
                 if self.is_awaitable_client() {
@@ -30,12 +31,12 @@ impl LobbyClose {
                 }
 
 
-                client_core.get_client_handle().send(LobbyCloseSuccessPacket(packet)).await;
+                client_core.get_client_handle().send(LobbyCloseSuccessPacket(packet));
             }
 
             _ => {
 
-                client_core.send_client_error(self, SendableError::AlreadyHostOrMember).await;
+                client_core.send_client_error(self, SendableError::AlreadyHostOrMember);
             },
 
 
@@ -60,7 +61,7 @@ pub struct LobbyCloseSuccess {
 }
 
 impl LobbyCloseSuccess {
-    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+    pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
         
 
         ServerCallback::Pass

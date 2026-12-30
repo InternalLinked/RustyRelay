@@ -11,6 +11,12 @@ use crate::networking::packethandler::AnyPacket;
 pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELAY_VERSION_BYTES: u32 = packed_version!();
 
+pub const DEFAULT_MAX_BYTES_PER_SECOND: usize = 1_000_000;
+
+/* The max amount of bytes that can wait in the queue of one client. A client that reads slower than the
+others send gets disconnected above it, otherwise its queue would fill up the memory */
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 1_000_000;
+
 
 static NOISE_PARAMS: OnceLock<NoiseParams> = OnceLock::new();
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -78,6 +84,17 @@ pub enum ClientContextInstruction {
     Awaitable {anypacket: AnyPacket, sender: oneshot::Sender<AnyPacket>},
     ResetLobbyState,
     RawPacket {raw_packet: Bytes}
+}
+
+impl ClientContextInstruction {
+    /* The memory this instruction takes up while it waits in a queue */
+    pub fn queued_size(&self) -> usize {
+        let payload = match self {
+            ClientContextInstruction::RawPacket { raw_packet } => raw_packet.len(),
+            _ => 0,
+        };
+        size_of::<Self>() + payload
+    }
 }
 
 pub fn random_code() -> u64 {

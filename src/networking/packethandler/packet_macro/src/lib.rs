@@ -371,7 +371,7 @@ pub fn packet(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     } else {
         quote::quote! {
-            pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobby_manager: &mut LobbyManagerHandle<TCPClientInstanceHandle>) -> ServerCallback {
+            pub async fn on_trigger_server_tcp(&self, client_core: &mut TCPClientInstanceCore, lobbies: &LobbyDirectory) -> ServerCallback {
                ServerCallback::Pass
             }
 

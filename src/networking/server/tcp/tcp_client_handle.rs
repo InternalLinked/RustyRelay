@@ -1,6 +1,6 @@
 use std::io::Error;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -26,11 +26,20 @@ use crate::{networking::{packethandler::{ AnyPacket, TCPServerPacketHandler, pac
 /* How long a freshly accepted peer gets to complete the Noise handshake */
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+pub struct ClientStats {
+    pub latency: AtomicU64,
+    pub bytes_received: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub queued_bytes: AtomicUsize, 
+}
+
+
 #[derive(Clone)]
 pub struct TCPClientInstanceHandle {
     sender: UnboundedSender<ClientContextInstruction>,
     id: u64,
-    latency: Arc<AtomicU64>
+    stats: Arc<ClientStats>
 }
 
 impl TCPClientInstanceHandle {
@@ -40,7 +49,7 @@ impl TCPClientInstanceHandle {
     }
 
     pub fn get_latency(&self) -> u64 {
-        self.latency.load(std::sync::atomic::Ordering::Relaxed)
+        self.stats.latency.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -84,15 +93,15 @@ pub struct TCPClientInstanceCore {
     awaitable_cache: Slab<oneshot::Sender<AnyPacket>>,
     pub write_buffer: BytesMut,
     pub lobby_state: ServerLobbyState,
-    pub latency: Arc<AtomicU64>,
+    pub stats: Arc<ClientStats>,
     pub last_ping_timestamp: u64,
 
 }
 
 impl TCPClientInstanceCore {
-    pub fn new(client_handle: TCPClientInstanceHandle, latency: Arc<AtomicU64>) -> Self {
+    pub fn new(client_handle: TCPClientInstanceHandle, stats: Arc<ClientStats>) -> Self {
 
-        Self {client_handle, awaitable_cache: Slab::new(), lobby_state: ServerLobbyState::Alone, write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH), latency, last_ping_timestamp: 0}
+        Self {client_handle, awaitable_cache: Slab::new(), lobby_state: ServerLobbyState::Alone, write_buffer: BytesMut::with_capacity(MAX_TCP_LENGTH), stats, last_ping_timestamp: 0}
     }
 
     pub fn get_client_handle(&mut self) -> &mut TCPClientInstanceHandle {
@@ -121,8 +130,8 @@ impl TCPClientInstanceCore {
 struct TCPClientContext {
     receiver: UnboundedReceiver<ClientContextInstruction>,
     lobbies: Arc<LobbyDirectory>,
-    latency: Arc<AtomicU64>,
-    _ip_slot: Arc<()>
+    stats: Arc<ClientStats>,
+    _ip_slot: Arc<()>,
 }
 
 
@@ -148,31 +157,31 @@ impl TCPClientContext {
         Track the outstanding bytes per client and disconnect it above a limit */
         let (sender, receiver) = mpsc::unbounded_channel::<ClientContextInstruction>();
 
-        let latency = Arc::new(AtomicU64::new(0));
-        let clone_lat = latency.clone();
+        let stats = Arc::new(ClientStats::default());
+        let clone_stats = stats.clone();
 
-        let client_handle = TCPClientInstanceHandle { sender, latency: latency.clone(), id };
+        let client_handle = TCPClientInstanceHandle { sender, stats: stats.clone(), id };
 
         let mut context = TCPClientContext {
             receiver,
             lobbies,
-            latency,
+            stats,
             _ip_slot
         };
 
         let client_handle_clone  = client_handle.clone();
 
         tokio::spawn(async move {
-            context.run(client_handle_clone, read_half, write_half, encryption_handler, clone_lat).await;
+            context.run(client_handle_clone, read_half, write_half, encryption_handler, clone_stats).await;
         });
         Some(client_handle)
     }
 
-    pub async fn run(&mut self, client_handle: TCPClientInstanceHandle, mut read_half: FramedReader<OwnedReadHalf>, mut write_half: FramedWriter<OwnedWriteHalf>, mut encryption_handler: EncryptionHandler, latency: Arc<AtomicU64>) {
+    pub async fn run(&mut self, client_handle: TCPClientInstanceHandle, mut read_half: FramedReader<OwnedReadHalf>, mut write_half: FramedWriter<OwnedWriteHalf>, mut encryption_handler: EncryptionHandler, stats: Arc<ClientStats>) {
         /* Really ugly code here but rusts burrowchecker forces me to do this */
-
+        
         let mut read_buffer = BytesMut::with_capacity(MAX_TCP_LENGTH);
-        let mut core = TCPClientInstanceCore::new(client_handle, latency);
+        let mut core = TCPClientInstanceCore::new(client_handle, stats);
 
         let mut ticker = interval(Duration::from_secs(5));
 

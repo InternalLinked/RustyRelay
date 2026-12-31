@@ -451,6 +451,22 @@ pub extern "C" fn relay_client_get_latency(handle: *mut RelayClientHandle) -> u6
     outcome.unwrap_or(0)
 }
 
+/// Returns the latency to the lobby host in milliseconds: this client's
+/// round-trip latency to the relay server plus the host's.
+///
+/// The host part is only refreshed while this client is a lobby member; until
+/// the first such ping it is 0, so the result equals `relay_client_get_latency`.
+/// A null handle (or a caught panic) yields 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn relay_client_get_latency_to_host(handle: *mut RelayClientHandle) -> u64 {
+    let outcome = catch_unwind(AssertUnwindSafe(|| match unsafe { handle_to_client(handle) } {
+        Some(client) => client.get_latency_to_host(),
+        None => 0,
+    }));
+
+    outcome.unwrap_or(0)
+}
+
 /// Kicks the client occupying `seat_id` from the current lobby. Host-only
 /// on the server side — if the caller isn't currently hosting, the
 /// underlying `kick_client` call itself returns `NotAuthorized` rather than

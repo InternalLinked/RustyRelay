@@ -234,7 +234,10 @@ impl TCPClientContext {
                 self.write(encoded).await
             }
             /* Only the server uses these */
-            Some(ClientContextInstruction::RawPacket { .. } | ClientContextInstruction::ResetLobbyState) => ClientCallback::Pass,
+            Some(ClientContextInstruction::RawPacket { .. } | ClientContextInstruction::ResetLobbyState) => {
+                self.core.latency_to_host.store(0, Ordering::Relaxed);
+                ClientCallback::Pass
+            },
             Some(ClientContextInstruction::Close) | None => ClientCallback::Kill,
         }
     }

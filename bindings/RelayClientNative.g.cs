@@ -102,6 +102,17 @@ namespace RelayClient.Interop
         internal static extern ulong relay_client_get_latency(RelayClientHandle* handle);
 
         /// <summary>
+        ///  Returns the latency to the lobby host in milliseconds: this client's
+        ///  round-trip latency to the relay server plus the host's.
+        ///
+        ///  The host part is only refreshed while this client is a lobby member; until
+        ///  the first such ping it is 0, so the result equals `relay_client_get_latency`.
+        ///  A null handle (or a caught panic) yields 0.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "relay_client_get_latency_to_host", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern ulong relay_client_get_latency_to_host(RelayClientHandle* handle);
+
+        /// <summary>
         ///  Kicks the client occupying `seat_id` from the current lobby. Host-only
         ///  on the server side — if the caller isn't currently hosting, the
         ///  underlying `kick_client` call itself returns `NotAuthorized` rather than

@@ -103,6 +103,10 @@ impl RelayClient {
         self.tcp_client.get_latency()
     }
 
+    pub fn get_latency_to_host(&self) -> u64 {
+        self.tcp_client.get_latency_to_host()
+    }
+
     pub fn create_lobby(&mut self) -> Result<String, SendableError>{
 
         /* Before sending a packet we first check locally if the client is actually already host/member */
